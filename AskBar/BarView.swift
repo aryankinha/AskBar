@@ -33,28 +33,30 @@ struct BarView: View {
 
     // MARK: Composer state
     @State private var inputText: String = ""
-    @State private var isLoading: Bool = false
-    @State private var selectedProvider: AIProvider = {
-        if let raw = UserDefaults.standard.string(forKey: AIProvider.selectedProviderDefaultsKey),
-           let p = AIProvider(rawValue: raw) {
-            return p
-        }
-        return .claude
-    }()
-    @State private var currentModel: String = AIProvider.claude.selectedModel
+    @AppStorage(AIProvider.selectedProviderDefaultsKey) private var selectedProviderRaw: String = "claude"
+    @FocusState private var composerFocused: Bool
+
+    private var selectedProvider: AIProvider {
+        AIProvider(rawValue: selectedProviderRaw) ?? .claude
+    }
 
     // MARK: Unified conversation
     @State private var messages: [ConversationMessage] = []
     @State private var streamTasks: [UUID: Task<Void, Never>] = [:]
+    @State private var activeStreamIDs: Set<UUID> = []
+    private var isLoading: Bool { !activeStreamIDs.isEmpty }
 
     // MARK: Speech (mic) and meeting (call audio)
     @StateObject private var speechManager = SpeechManager()
     @StateObject private var meetingModeCapture = MeetingAudioCapture.shared
     @State private var pulse: Bool = false
+    @State private var suppressNextAutoSend: Bool = false
 
     // MARK: Auto-trigger / popover
     @State private var autoTriggerTask: Task<Void, Never>?
     @State private var lastAutoTriggerAt: Date?
+    @State private var lastAutoTriggerTranscript: String = ""
+    @State private var lastAutoScrollAt: Date = .distantPast
     @State private var meetingPopoverOpen: Bool = false
     @State private var providerPopoverOpen: Bool = false
 
@@ -87,35 +89,56 @@ struct BarView: View {
         .shadow(color: Color.black.opacity(0.25), radius: 20, x: 0, y: 8)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isExpanded)
         .onChange(of: isExpanded) { _, exp in onExpansionChange(exp) }
-        .onChange(of: meetingModeCapture.isCapturing) { _, _ in restartAutoTriggerLoop() }
+        .onChange(of: meetingModeCapture.isCapturing) { _, capturing in
+            if !capturing {
+                lastAutoTriggerTranscript = ""
+                lastAutoTriggerAt = nil
+            }
+            restartAutoTriggerLoop()
+        }
         .onChange(of: autoTriggerEnabled) { _, _ in restartAutoTriggerLoop() }
         .onChange(of: autoTriggerInterval) { _, _ in restartAutoTriggerLoop() }
-        .onChange(of: speechManager.isRecording) { _, recording in
-            // Free up the system speech recognizer for the user mic, then
-            // hand it back to the meeting recognizer when dictation ends.
-            // Without this the meeting "Them" transcript silently dies after
-            // the first dictation pass.
-            if recording {
-                meetingModeCapture.pauseRecognizer()
-            } else {
-                // Small delay so the user-mic SFSpeechRecognizer fully tears
-                // down before we grab the slot back.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    meetingModeCapture.resumeRecognizer()
-                }
-            }
-        }
         .onChange(of: speechManager.transcript) { _, v in
             if !v.isEmpty { inputText = v }
         }
-        .onChange(of: selectedProvider) { _, p in
-            UserDefaults.standard.set(p.rawValue, forKey: AIProvider.selectedProviderDefaultsKey)
-            currentModel = p.selectedModel
+        .onChange(of: speechManager.errorMessage) { _, message in
+            guard let message, !message.isEmpty else { return }
+            messages.append(ConversationMessage(role: .assistant,
+                                                text: message,
+                                                isStreaming: false,
+                                                isError: true,
+                                                timestamp: Date()))
+            DispatchQueue.main.async {
+                speechManager.errorMessage = nil
+            }
         }
-        .onAppear { currentModel = selectedProvider.selectedModel }
+        .onAppear {
+            // Free the shared speech recognizer before dictation starts, and
+            // give it back only once the microphone really is idle.
+            speechManager.onWillStart = { [weak capture = meetingModeCapture] in
+                capture?.pauseRecognizer()
+            }
+            speechManager.onDidStop = { [weak capture = meetingModeCapture, weak speech = speechManager] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    guard let speech, !speech.isRecording, !speech.isStarting else { return }
+                    capture?.resumeRecognizer()
+                }
+            }
+            DispatchQueue.main.async { composerFocused = true }
+        }
         .onReceive(meetingModeCapture.utterancePublisher) { handleIncomingUtterance($0) }
         .onReceive(NotificationCenter.default.publisher(for: .askBarStartVoiceSession)) { _ in
             startVoiceSession()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .askBarDidShow)) { _ in
+            DispatchQueue.main.async { composerFocused = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .askBarWillHide)) { _ in
+            // Never leave the microphone listening while the bar is hidden.
+            if speechManager.isRecording {
+                suppressNextAutoSend = true
+                speechManager.stopRecording()
+            }
         }
         .background(escapeMonitor)
     }
@@ -130,7 +153,13 @@ struct BarView: View {
     }
 
     private var escapeMonitor: some View {
-        EscapeKeyHandler { onClose() }
+        EscapeKeyHandler {
+            if speechManager.isRecording {
+                suppressNextAutoSend = true
+                speechManager.stopRecording()
+            }
+            onClose()
+        }
     }
 
     // MARK: - Composer
@@ -143,6 +172,7 @@ struct BarView: View {
             TextField(composerPlaceholder, text: $inputText)
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
+                .focused($composerFocused)
                 .onSubmit { sendUserPrompt() }
 
             primaryAction
@@ -180,7 +210,8 @@ struct BarView: View {
         .popover(isPresented: $providerPopoverOpen, arrowEdge: .bottom) {
             providerPopover
         }
-        .help("Provider: \(selectedProvider.displayName) · \(currentModel)")
+        .help("Provider: \(selectedProvider.displayName) · \(selectedProvider.selectedModel)")
+        .accessibilityLabel("Provider \(selectedProvider.displayName), model \(selectedProvider.selectedModel)")
     }
 
     private var providerPopover: some View {
@@ -193,7 +224,7 @@ struct BarView: View {
                 .padding(.bottom, 4)
             ForEach(AIProvider.allCases) { provider in
                 Button {
-                    selectedProvider = provider
+                    selectedProviderRaw = provider.rawValue
                     providerPopoverOpen = false
                 } label: {
                     HStack(spacing: 8) {
@@ -241,11 +272,15 @@ struct BarView: View {
                 Image(systemName: "person.wave.2")
                     .font(.system(size: 11, weight: .semibold))
                     .symbolEffect(.variableColor.iterative, isActive: meetingModeCapture.isCapturing)
-                if let countdown = countdownText {
-                    Text(countdown)
-                        .font(.system(size: 10, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                if countdownText != nil {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        if let live = countdownText {
+                            Text(live)
+                                .font(.system(size: 10, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
             .foregroundStyle(meetingModeCapture.isCapturing ? Color.green : Color.primary)
@@ -264,6 +299,7 @@ struct BarView: View {
         .help(meetingModeCapture.isCapturing
               ? "Meeting Mode is on. Click for options."
               : "Configure Meeting Mode")
+        .accessibilityLabel(meetingModeCapture.isCapturing ? "Meeting Mode on" : "Meeting Mode off")
     }
 
     private var meetingDotColor: Color {
@@ -277,7 +313,7 @@ struct BarView: View {
               autoTriggerEnabled,
               let last = lastAutoTriggerAt else { return nil }
         let elapsed = Date().timeIntervalSince(last)
-        let interval = max(1.0, autoTriggerInterval)
+        let interval = max(5.0, autoTriggerInterval)
         let remaining = max(0, Int(interval - elapsed))
         return "\(remaining)s"
     }
@@ -299,7 +335,7 @@ struct BarView: View {
             }
 
             Toggle(isOn: Binding(
-                get: { meetingModeCapture.isCapturing },
+                get: { meetingModeCapture.isCapturing || meetingModeCapture.isStarting },
                 set: { newValue in
                     Task {
                         if newValue { await meetingModeCapture.startCapture() }
@@ -312,6 +348,19 @@ struct BarView: View {
             }
             .toggleStyle(.switch)
             .controlSize(.small)
+
+            if meetingModeCapture.isStarting {
+                Text("Starting…")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+
+            if meetingModeCapture.isCapturingAllAudio && meetingModeCapture.isCapturing {
+                Text("No supported meeting app detected — AskBar is listening to all system audio.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             Divider()
 
@@ -397,12 +446,12 @@ struct BarView: View {
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasInput = !trimmed.isEmpty
         return Button {
-            if hasInput {
+            if speechManager.isRecording {
+                speechManager.stopRecording()
+            } else if hasInput {
                 sendUserPrompt()
             } else {
-                if !speechManager.isRecording {
-                    speechManager.baseText = inputText
-                }
+                speechManager.baseText = inputText
                 speechManager.toggle()
             }
         } label: {
@@ -417,20 +466,23 @@ struct BarView: View {
             }
         }
         .buttonStyle(.plain)
-        .disabled(isLoading)
-        .keyboardShortcut(.return, modifiers: [])
+        .disabled(isLoading && !speechManager.isRecording)
         .onChange(of: speechManager.isRecording) { oldValue, recording in
             if recording {
+                suppressNextAutoSend = false
                 withAnimation(.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
                     pulse = true
                 }
             } else {
                 pulse = false
             }
-            // Auto-submit the prompt as soon as recording ends (default ON).
+            // Auto-submit the prompt as soon as recording ends (default ON),
+            // unless the user already sent or hid the bar.
             if oldValue && !recording {
+                let shouldAutoSend = !suppressNextAutoSend
+                suppressNextAutoSend = false
                 let autoSend = (UserDefaults.standard.object(forKey: "micAutoSendOnStop") as? Bool) ?? true
-                if autoSend && !isLoading {
+                if shouldAutoSend && autoSend && !isLoading {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                         let trimmedNow = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmedNow.isEmpty && !isLoading {
@@ -440,17 +492,23 @@ struct BarView: View {
                 }
             }
         }
-        .help(hasInput ? "Send (↩)" : (speechManager.isRecording ? "Stop dictation" : "Start dictation"))
+        .help(speechManager.isRecording
+              ? "Stop dictation"
+              : (hasInput ? "Send (↩)" : "Start dictation"))
+        .accessibilityLabel(speechManager.isRecording
+                            ? "Stop dictation"
+                            : (hasInput ? "Send message" : "Start dictation"))
     }
 
     private func primaryActionIcon(hasInput: Bool) -> String {
+        if speechManager.isRecording { return "stop.fill" }
         if hasInput { return "arrow.up" }
-        return speechManager.isRecording ? "mic.fill" : "mic"
+        return "mic"
     }
 
     private func primaryActionFill(hasInput: Bool) -> Color {
-        if hasInput { return Color.accentColor }
         if speechManager.isRecording { return Color.red }
+        if hasInput { return Color.accentColor }
         return Color.primary.opacity(0.12)
     }
 
@@ -479,7 +537,15 @@ struct BarView: View {
                     withAnimation { proxy.scrollTo("threadBottom", anchor: .bottom) }
                 }
                 .onChange(of: messages.last?.text) { _, _ in
-                    withAnimation { proxy.scrollTo("threadBottom", anchor: .bottom) }
+                    // Token-by-token updates can fire hundreds of times per
+                    // answer; keep the follow-the-stream effect without
+                    // animating on every chunk.
+                    let now = Date()
+                    guard now.timeIntervalSince(lastAutoScrollAt) > 0.12 else { return }
+                    lastAutoScrollAt = now
+                    withAnimation(.linear(duration: 0.12)) {
+                        proxy.scrollTo("threadBottom", anchor: .bottom)
+                    }
                 }
             }
         }
@@ -502,6 +568,7 @@ struct BarView: View {
             .buttonStyle(.plain)
             .disabled(messages.isEmpty)
             .help("Copy whole conversation")
+            .accessibilityLabel("Copy conversation")
             Button {
                 clearThread()
             } label: {
@@ -513,6 +580,7 @@ struct BarView: View {
             .buttonStyle(.plain)
             .disabled(messages.isEmpty)
             .help("Clear conversation")
+            .accessibilityLabel("Clear conversation")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
@@ -595,14 +663,21 @@ struct BarView: View {
     private func sendUserPrompt() {
         let prompt = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !isLoading else { return }
+        if speechManager.isRecording {
+            // The user is sending mid-dictation; do not let the stop handler
+            // auto-send a second request.
+            suppressNextAutoSend = true
+            speechManager.stopRecording()
+        }
         inputText = ""
         speechManager.baseText = ""
+        composerFocused = true
         appendUserAndStreamReply(prompt: prompt, role: .assistant, hideUserBubble: false)
     }
 
     private func sendSuggestion(isAuto: Bool) {
         let prompt = autoTriggerPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
+        guard !prompt.isEmpty, !isLoading else { return }
         if isAuto { lastAutoTriggerAt = Date() }
         appendUserAndStreamReply(prompt: prompt,
                                  role: isAuto ? .autoSuggestion : .assistant,
@@ -626,12 +701,16 @@ struct BarView: View {
                                         timestamp: Date())
         messages.append(aiMsg)
         let id = aiMsg.id
+        activeStreamIDs.insert(id)
         let provider = selectedProvider
         let meetingContext = meetingModeCapture.isCapturing ? meetingModeCapture.getContextForPrompt() : ""
         let systemPrompt = buildSystemPrompt(meetingContext: meetingContext)
 
-        isLoading = true
         let task = Task { @MainActor in
+            defer {
+                activeStreamIDs.remove(id)
+                streamTasks[id] = nil
+            }
             do {
                 let service = AIServiceFactory.make(for: provider)
                 let stream = try await service.send(prompt: prompt, systemPrompt: systemPrompt)
@@ -646,13 +725,13 @@ struct BarView: View {
                 }
             } catch {
                 if let idx = messages.firstIndex(where: { $0.id == id }) {
-                    messages[idx].text = "Error: \(error.localizedDescription)"
+                    let errorText = "Error: \(error.localizedDescription)"
+                    // Preserve whatever streamed before the failure.
+                    messages[idx].text += messages[idx].text.isEmpty ? errorText : "\n\n" + errorText
                     messages[idx].isError = true
                     messages[idx].isStreaming = false
                 }
             }
-            isLoading = false
-            streamTasks[id] = nil
         }
         streamTasks[id] = task
     }
@@ -671,8 +750,9 @@ struct BarView: View {
                                             isError: false,
                                             timestamp: Date()))
 
-        // Only auto-respond when the toggle is on.
-        guard autoOnSilence else { return }
+        // Only auto-respond when the toggle is on, and serialize replies so a
+        // fast speaker cannot pile up overlapping API requests.
+        guard autoOnSilence, !isLoading else { return }
 
         let aiMsg = ConversationMessage(role: .assistant,
                                         text: "",
@@ -681,11 +761,16 @@ struct BarView: View {
                                         timestamp: Date())
         messages.append(aiMsg)
         let id = aiMsg.id
+        activeStreamIDs.insert(id)
         let provider = selectedProvider
         let prompt = "The other person on the call just said: \"\(trimmed)\"\n\nGive me a brief, direct reply I can say back."
         let systemPrompt = buildSystemPrompt(meetingContext: meetingModeCapture.getContextForPrompt())
 
         let task = Task { @MainActor in
+            defer {
+                activeStreamIDs.remove(id)
+                streamTasks[id] = nil
+            }
             do {
                 let service = AIServiceFactory.make(for: provider)
                 let stream = try await service.send(prompt: prompt, systemPrompt: systemPrompt)
@@ -700,12 +785,12 @@ struct BarView: View {
                 }
             } catch {
                 if let idx = messages.firstIndex(where: { $0.id == id }) {
-                    messages[idx].text = "Error: \(error.localizedDescription)"
+                    let errorText = "Error: \(error.localizedDescription)"
+                    messages[idx].text += messages[idx].text.isEmpty ? errorText : "\n\n" + errorText
                     messages[idx].isError = true
                     messages[idx].isStreaming = false
                 }
             }
-            streamTasks[id] = nil
         }
         streamTasks[id] = task
     }
@@ -713,8 +798,10 @@ struct BarView: View {
     private func clearThread() {
         for (_, task) in streamTasks { task.cancel() }
         streamTasks.removeAll()
+        activeStreamIDs.removeAll()
+        lastAutoTriggerAt = nil
+        lastAutoTriggerTranscript = ""
         messages.removeAll()
-        isLoading = false
     }
 
     private func copyThread() {
@@ -740,6 +827,7 @@ struct BarView: View {
             speechManager.stopRecording()
         }
         speechManager.toggle()
+        composerFocused = true
     }
 
     // MARK: - Auto-trigger loop
@@ -757,7 +845,8 @@ struct BarView: View {
                 if Task.isCancelled { break }
                 guard meetingModeCapture.isCapturing, autoTriggerEnabled else { break }
                 let transcript = meetingModeCapture.rollingTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !transcript.isEmpty, !isLoading else { continue }
+                guard !transcript.isEmpty, transcript != lastAutoTriggerTranscript, !isLoading else { continue }
+                lastAutoTriggerTranscript = transcript
                 sendSuggestion(isAuto: true)
             }
         }
@@ -789,11 +878,20 @@ struct EscapeKeyHandler: NSViewRepresentable {
             super.viewDidMoveToWindow()
             if window != nil, monitor == nil {
                 monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                    if event.keyCode == 53 { // ESC
-                        self?.onEscape?()
-                        return nil
+                    // Local monitors see events for the whole application.
+                    // Only consume Esc when this bar is the visible, key
+                    // window — never in Settings or in a popover.
+                    guard let self,
+                          event.keyCode == 53, // ESC
+                          event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+                          let window = self.window,
+                          window.isVisible,
+                          window.isKeyWindow,
+                          event.window === window else {
+                        return event
                     }
-                    return event
+                    self.onEscape?()
+                    return nil
                 }
             } else if window == nil, let m = monitor {
                 NSEvent.removeMonitor(m)

@@ -12,6 +12,7 @@ import AVFoundation
 final class SpeechManager: ObservableObject {
     @Published var transcript: String = ""
     @Published var isRecording: Bool = false
+    @Published private(set) var isStarting: Bool = false
     @Published var errorMessage: String?
 
     /// Caller sets this to the current text-field value before invoking
@@ -19,11 +20,21 @@ final class SpeechManager: ObservableObject {
     /// instead of replacing whatever the user already typed.
     var baseText: String = ""
 
+    /// Called on the main actor immediately before a recognition task starts,
+    /// after permissions have been granted. Used to free the system recognition
+    /// slot before opening the microphone.
+    var onWillStart: (() -> Void)?
+
+    /// Called on the main actor whenever a recording attempt ends or fails.
+    var onDidStop: (() -> Void)?
+
     private let recognizer: SFSpeechRecognizer? = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private let audioEngine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var silenceTimer: Timer?
+    private var startWatchdog: Timer?
+    private var tapInstalled = false
 
     func toggle() {
         if isRecording {
@@ -34,6 +45,11 @@ final class SpeechManager: ObservableObject {
     }
 
     func startRecording() async {
+        guard !isRecording, !isStarting else { return }
+        isStarting = true
+        defer { isStarting = false }
+        errorMessage = nil
+
         guard let recognizer = recognizer, recognizer.isAvailable else {
             errorMessage = "Speech recognizer not available"
             return
@@ -46,7 +62,7 @@ final class SpeechManager: ObservableObject {
             }
         }
         guard speechAuth == .authorized else {
-            errorMessage = "Speech recognition permission denied"
+            errorMessage = "Speech recognition permission denied. Enable it in System Settings > Privacy & Security > Speech Recognition."
             return
         }
 
@@ -64,18 +80,20 @@ final class SpeechManager: ObservableObject {
             }
         }
         guard micAuth else {
-            errorMessage = "Microphone permission denied"
+            errorMessage = "Microphone permission denied. Enable it in System Settings > Privacy & Security > Microphone."
             return
         }
 
+        onWillStart?()
         do {
             try beginAudioSession(recognizer: recognizer)
             isRecording = true
-            // Do NOT touch transcript here — real recognition output will
-            // populate it. Resetting it would erase the user's prior text.
+            armStartWatchdog()
         } catch {
             errorMessage = error.localizedDescription
+            removeTapIfNeeded()
             cleanup()
+            onDidStop?()
         }
     }
 
@@ -83,6 +101,10 @@ final class SpeechManager: ObservableObject {
         // Cancel previous task
         task?.cancel()
         task = nil
+        silenceTimer?.invalidate()
+        silenceTimer = nil
+        startWatchdog?.invalidate()
+        startWatchdog = nil
 
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
@@ -91,18 +113,33 @@ final class SpeechManager: ObservableObject {
         let inputNode = audioEngine.inputNode
         let format = inputNode.outputFormat(forBus: 0)
 
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            self?.request?.append(buffer)
+        // Capture the request locally: the tap runs on the real-time audio
+        // thread and must never read mutable main-actor state.
+        removeTapIfNeeded()
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            req.append(buffer)
         }
+        tapInstalled = true
 
         audioEngine.prepare()
-        try audioEngine.start()
+        do {
+            try audioEngine.start()
+        } catch {
+            removeTapIfNeeded()
+            request = nil
+            throw error
+        }
 
         task = recognizer.recognitionTask(with: req) { [weak self] result, error in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
+                // Ignore callbacks from a task that has already been replaced.
+                guard self.request === req else { return }
+
                 if let result = result {
+                    startWatchdog?.invalidate()
+                    startWatchdog = nil
+
                     let spoken = result.bestTranscription.formattedString
                     let combined: String
                     if self.baseText.isEmpty {
@@ -127,15 +164,23 @@ final class SpeechManager: ObservableObject {
                     } else {
                         let autoStop = (UserDefaults.standard.object(forKey: "micAutoStop") as? Bool) ?? true
                         if autoStop {
-                            self.silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+                            let timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
                                 Task { @MainActor [weak self] in
                                     self?.stopRecording()
                                 }
                             }
+                            self.silenceTimer = timer
+                            RunLoop.main.add(timer, forMode: .common)
                         }
                     }
                 }
-                if error != nil {
+
+                if let error = error {
+                    let nsError = error as NSError
+                    let isBenign = (nsError.code == 301 || nsError.code == 203 || nsError.code == 216 || nsError.code == 1110)
+                    if !isBenign {
+                        self.errorMessage = "Speech error: \(error.localizedDescription)"
+                    }
                     self.stopRecording()
                 }
             }
@@ -143,15 +188,44 @@ final class SpeechManager: ObservableObject {
     }
 
     func stopRecording() {
+        guard isRecording || isStarting || tapInstalled || request != nil else { return }
+
         silenceTimer?.invalidate()
         silenceTimer = nil
+        startWatchdog?.invalidate()
+        startWatchdog = nil
+
         if audioEngine.isRunning {
             audioEngine.stop()
-            audioEngine.inputNode.removeTap(onBus: 0)
         }
+        removeTapIfNeeded()
         request?.endAudio()
         cleanup()
         isRecording = false
+        onDidStop?()
+    }
+
+    private func armStartWatchdog() {
+        startWatchdog?.invalidate()
+        // If the user grants permission but never speaks, don't leave the
+        // microphone open forever.
+        let timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isRecording else { return }
+                let hasContent = !self.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if !hasContent {
+                    self.stopRecording()
+                }
+            }
+        }
+        startWatchdog = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func removeTapIfNeeded() {
+        guard tapInstalled else { return }
+        audioEngine.inputNode.removeTap(onBus: 0)
+        tapInstalled = false
     }
 
     private func cleanup() {
