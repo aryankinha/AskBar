@@ -35,6 +35,9 @@ final class SpeechManager: ObservableObject {
     private var silenceTimer: Timer?
     private var startWatchdog: Timer?
     private var tapInstalled = false
+    /// Set synchronously when a recording is requested and cleared on stop, so
+    /// a stop during a permission prompt cancels the pending start.
+    private var desiredRecording = false
 
     func toggle() {
         if isRecording {
@@ -47,11 +50,13 @@ final class SpeechManager: ObservableObject {
     func startRecording() async {
         guard !isRecording, !isStarting else { return }
         isStarting = true
+        desiredRecording = true
         defer { isStarting = false }
         errorMessage = nil
 
         guard let recognizer = recognizer, recognizer.isAvailable else {
             errorMessage = "Speech recognizer not available"
+            desiredRecording = false
             return
         }
 
@@ -61,8 +66,10 @@ final class SpeechManager: ObservableObject {
                 cont.resume(returning: status)
             }
         }
+        guard desiredRecording else { return }
         guard speechAuth == .authorized else {
             errorMessage = "Speech recognition permission denied. Enable it in System Settings > Privacy & Security > Speech Recognition."
+            desiredRecording = false
             return
         }
 
@@ -79,18 +86,25 @@ final class SpeechManager: ObservableObject {
                 cont.resume(returning: false)
             }
         }
+        guard desiredRecording else { return }
         guard micAuth else {
             errorMessage = "Microphone permission denied. Enable it in System Settings > Privacy & Security > Microphone."
+            desiredRecording = false
             return
         }
 
         onWillStart?()
+        guard desiredRecording else {
+            onDidStop?()
+            return
+        }
         do {
             try beginAudioSession(recognizer: recognizer)
             isRecording = true
             armStartWatchdog()
         } catch {
             errorMessage = error.localizedDescription
+            desiredRecording = false
             removeTapIfNeeded()
             cleanup()
             onDidStop?()
@@ -188,6 +202,7 @@ final class SpeechManager: ObservableObject {
     }
 
     func stopRecording() {
+        desiredRecording = false
         guard isRecording || isStarting || tapInstalled || request != nil else { return }
 
         silenceTimer?.invalidate()
