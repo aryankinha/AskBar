@@ -18,6 +18,7 @@ struct NvidiaService: AIServiceProtocol {
         let svc = OpenAICompatibleService(endpoint: url,
                                           apiKey: key,
                                           model: AIProvider.nvidia.selectedModel,
+                                          providerName: "NVIDIA",
                                           extraHeaders: [:])
         return try await svc.stream(prompt: prompt, systemPrompt: systemPrompt)
     }

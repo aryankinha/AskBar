@@ -11,11 +11,13 @@ struct OpenAICompatibleService {
     let endpoint: URL
     let apiKey: String
     let model: String
+    let providerName: String
     let extraHeaders: [String: String]
 
     func stream(prompt: String, systemPrompt: String) async throws -> AsyncThrowingStream<String, Error> {
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
+        req.timeoutInterval = AIServiceFactory.requestTimeout
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         for (k, v) in extraHeaders {
@@ -38,16 +40,8 @@ struct OpenAICompatibleService {
             let task = Task {
                 do {
                     for try await line in lineStream {
-                        guard line.hasPrefix("data:") else { continue }
-                        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        if payload.isEmpty || payload == "[DONE]" { continue }
-                        if let data = payload.data(using: .utf8),
-                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                           let choices = obj["choices"] as? [[String: Any]],
-                           let first = choices.first,
-                           let delta = first["delta"] as? [String: Any],
-                           let content = delta["content"] as? String {
-                            continuation.yield(content)
+                        if let text = try StreamParser.openAIText(from: line, provider: providerName) {
+                            continuation.yield(text)
                         }
                     }
                     continuation.finish()
@@ -70,6 +64,7 @@ struct OpenAIService: AIServiceProtocol {
         }
         let svc = OpenAICompatibleService(endpoint: url, apiKey: key,
                                           model: AIProvider.openai.selectedModel,
+                                          providerName: "OpenAI",
                                           extraHeaders: [:])
         return try await svc.stream(prompt: prompt, systemPrompt: systemPrompt)
     }
@@ -85,6 +80,7 @@ struct GroqService: AIServiceProtocol {
         }
         let svc = OpenAICompatibleService(endpoint: url, apiKey: key,
                                           model: AIProvider.groq.selectedModel,
+                                          providerName: "Groq",
                                           extraHeaders: [:])
         return try await svc.stream(prompt: prompt, systemPrompt: systemPrompt)
     }
@@ -100,6 +96,7 @@ struct OpenRouterService: AIServiceProtocol {
         }
         let svc = OpenAICompatibleService(endpoint: url, apiKey: key,
                                           model: AIProvider.openrouter.selectedModel,
+                                          providerName: "OpenRouter",
                                           extraHeaders: [
                                             "HTTP-Referer": "https://askbar.app",
                                             "X-Title": "AskBar"

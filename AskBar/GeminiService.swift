@@ -11,13 +11,17 @@ struct GeminiService: AIServiceProtocol {
             throw AIServiceError.missingAPIKey(provider: "Gemini")
         }
         let model = AIProvider.gemini.selectedModel
-        // Use SSE-style streaming
-        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):streamGenerateContent?alt=sse&key=\(key)") else {
+        let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
+        // Use SSE-style streaming. The key goes in a header (not the URL) so
+        // it cannot leak through proxy logs or error metadata.
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):streamGenerateContent?alt=sse") else {
             throw AIServiceError.invalidResponse
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = AIServiceFactory.requestTimeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
 
         let body: [String: Any] = [
             "systemInstruction": [
@@ -35,20 +39,8 @@ struct GeminiService: AIServiceProtocol {
             let task = Task {
                 do {
                     for try await line in lineStream {
-                        guard line.hasPrefix("data:") else { continue }
-                        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        if payload.isEmpty { continue }
-                        if let data = payload.data(using: .utf8),
-                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                           let candidates = obj["candidates"] as? [[String: Any]],
-                           let first = candidates.first,
-                           let content = first["content"] as? [String: Any],
-                           let parts = content["parts"] as? [[String: Any]] {
-                            for part in parts {
-                                if let text = part["text"] as? String {
-                                    continuation.yield(text)
-                                }
-                            }
+                        if let text = try StreamParser.geminiText(from: line) {
+                            continuation.yield(text)
                         }
                     }
                     continuation.finish()

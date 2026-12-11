@@ -37,31 +37,36 @@ enum AIProvider: String, CaseIterable, Identifiable, Codable {
         }
     }
 
+    // Model IDs below were verified against the providers' public catalogs on
+    // 2026-12-11. They still change regularly: validate any stored selection
+    // against this list, and refresh the catalogs before a release.
     var defaultModel: String {
         switch self {
-        case .claude: return "claude-opus-4-5"
-        case .openai: return "gpt-4o"
-        case .groq: return "llama-3.3-70b-versatile"
-        case .gemini: return "gemini-2.0-flash"
-        case .openrouter: return "mistralai/mistral-7b-instruct"
-        case .nvidia: return "meta/llama-3.3-70b-instruct"
+        case .claude: return "claude-opus-5-5"
+        case .openai: return "gpt-6.2-sol"
+        case .groq: return "openai/gpt-oss-120b"
+        case .gemini: return "gemini-4-hydrogen"
+        case .openrouter: return "meta-llama/llama-3.3-70b-instruct"
+        case .nvidia: return "nvidia/nemotron-3.5-lightning-30b-a3b"
         }
     }
 
     var availableModels: [String] {
         switch self {
         case .claude:
-            return ["claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5"]
+            return ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
         case .openai:
-            return ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-3.5-turbo"]
+            return ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"]
         case .groq:
-            return ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768", "gemma2-9b-it"]
+            return ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
         case .gemini:
-            return ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-pro", "gemini-1.5-flash"]
+            return ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
         case .openrouter:
-            return ["mistralai/mistral-7b-instruct", "meta-llama/llama-3.3-70b-instruct", "google/gemma-3-27b-it", "deepseek/deepseek-r1"]
+            return ["meta-llama/llama-3.3-70b-instruct", "google/gemma-3-27b-it",
+                    "google/gemini-4-neon", "openai/gpt-6.2-astra"]
         case .nvidia:
-            return ["meta/llama-3.3-70b-instruct", "nvidia/llama-3.1-nemotron-70b-instruct", "mistralai/mistral-large", "google/gemma-3-27b-it"]
+            return ["nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia/nemotron-3-ultra-550b-a55b",
+                    "mistralai/mistral-large-4-1t-a52b", "moonshotai/kimi-k3.1-pro"]
         }
     }
 
@@ -73,11 +78,12 @@ enum AIProvider: String, CaseIterable, Identifiable, Codable {
         "selectedModel_\(rawValue)"
     }
 
-    /// Currently chosen model for this provider, persisted in `UserDefaults`,
-    /// falling back to `defaultModel` when none has been selected.
+    /// Currently chosen model for this provider, persisted in `UserDefaults`.
+    /// Falls back to `defaultModel` when nothing is stored or when the stored
+    /// model has been removed from the catalog (avoiding silent 404s).
     var selectedModel: String {
-        let stored = UserDefaults.standard.string(forKey: selectedModelDefaultsKey)
-        if let stored = stored, !stored.isEmpty {
+        if let stored = UserDefaults.standard.string(forKey: selectedModelDefaultsKey),
+           availableModels.contains(stored) {
             return stored
         }
         return defaultModel

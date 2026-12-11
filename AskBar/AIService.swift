@@ -30,6 +30,10 @@ extension AIServiceProtocol {
 }
 
 enum AIServiceFactory {
+    /// Long enough for reasoning models to emit a first token, short enough
+    /// that a dead connection does not hang the bar forever.
+    static let requestTimeout: TimeInterval = 120
+
     static func make(for provider: AIProvider) -> AIServiceProtocol {
         switch provider {
         case .claude: return ClaudeService()
@@ -42,9 +46,7 @@ enum AIServiceFactory {
     }
 
     static func apiKey(for provider: AIProvider) -> String? {
-        let key = UserDefaults.standard.string(forKey: provider.apiKeyDefaultsKey)
-        guard let key = key, !key.isEmpty else { return nil }
-        return key
+        APIKeyStore.key(for: provider)
     }
 }
 
@@ -56,14 +58,22 @@ extension URLSession {
             throw AIServiceError.invalidResponse
         }
         if !(200..<300).contains(http.statusCode) {
-            // Drain body for error message
-            var body = ""
-            for try await line in bytes.lines {
-                body += line + "\n"
-                if body.count > 2000 { break }
-            }
+            let body = await drainBody(bytes)
             throw AIServiceError.httpError(status: http.statusCode, body: body)
         }
+
+        // A 2xx response that is not SSE is normally a JSON error body from a
+        // gateway or a provider rejecting the request. Surface it instead of
+        // silently presenting an empty answer.
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        if !contentType.isEmpty && !contentType.contains("text/event-stream") {
+            let body = await drainBody(bytes)
+            throw AIServiceError.httpError(
+                status: http.statusCode,
+                body: body.isEmpty ? "Unexpected response from server." : body
+            )
+        }
+
         let stream = AsyncThrowingStream<String, Error> { continuation in
             let task = Task {
                 do {
@@ -78,5 +88,20 @@ extension URLSession {
             continuation.onTermination = { _ in task.cancel() }
         }
         return (stream, http)
+    }
+
+    /// Drain at most ~500 characters of an error body for the user-visible
+    /// message. Reading line-by-line avoids unbounded HTML/JSON dumps.
+    private func drainBody(_ bytes: URLSession.AsyncBytes) async -> String {
+        var body = ""
+        do {
+            for try await line in bytes.lines {
+                body += line + "\n"
+                if body.count >= 500 { break }
+            }
+        } catch {
+            // The HTTP status is still the useful part of the error.
+        }
+        return String(body.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
     }
 }

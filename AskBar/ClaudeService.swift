@@ -15,13 +15,14 @@ struct ClaudeService: AIServiceProtocol {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = AIServiceFactory.requestTimeout
         req.setValue(key, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         req.setValue("application/json", forHTTPHeaderField: "content-type")
 
         let body: [String: Any] = [
             "model": AIProvider.claude.selectedModel,
-            "max_tokens": 1024,
+            "max_tokens": 2048,
             "stream": true,
             "system": systemPrompt,
             "messages": [["role": "user", "content": prompt]]
@@ -34,15 +35,7 @@ struct ClaudeService: AIServiceProtocol {
             let task = Task {
                 do {
                     for try await line in lineStream {
-                        guard line.hasPrefix("data:") else { continue }
-                        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        if payload.isEmpty { continue }
-                        if let data = payload.data(using: .utf8),
-                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                           let type = obj["type"] as? String,
-                           type == "content_block_delta",
-                           let delta = obj["delta"] as? [String: Any],
-                           let text = delta["text"] as? String {
+                        if let text = try StreamParser.claudeText(from: line) {
                             continuation.yield(text)
                         }
                     }
