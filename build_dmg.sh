@@ -18,7 +18,8 @@ rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR" "$STAGING"
 
 echo "▶︎ Building $SCHEME ($CONFIG)…"
-xcodebuild \
+BUILD_LOG="$BUILD_DIR/xcodebuild.log"
+if ! xcodebuild \
   -project "$PROJECT_DIR/AskBar.xcodeproj" \
   -scheme "$SCHEME" \
   -configuration "$CONFIG" \
@@ -27,7 +28,12 @@ xcodebuild \
   CODE_SIGN_IDENTITY="-" \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGNING_ALLOWED=NO \
-  build | tail -20
+  build > "$BUILD_LOG" 2>&1; then
+  echo "✖ Build failed — last 60 log lines:"
+  tail -60 "$BUILD_LOG"
+  exit 1
+fi
+tail -5 "$BUILD_LOG"
 
 APP_PATH="$BUILD_DIR/DerivedData/Build/Products/$CONFIG/$APP_NAME"
 if [ ! -d "$APP_PATH" ]; then
@@ -35,8 +41,12 @@ if [ ! -d "$APP_PATH" ]; then
   exit 1
 fi
 
-echo "▶︎ Ad-hoc signing the app…"
-codesign --force --deep --sign - "$APP_PATH"
+echo "▶︎ Signing the app (ad-hoc, hardened runtime, audio-input entitlement)…"
+codesign --force --sign - \
+  --options runtime \
+  --entitlements "$PROJECT_DIR/AskBar/AskBar.entitlements" \
+  "$APP_PATH"
+codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
 echo "▶︎ Copying .app to staging…"
 cp -R "$APP_PATH" "$STAGING/"

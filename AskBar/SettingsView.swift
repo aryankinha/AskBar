@@ -4,6 +4,9 @@
 //
 
 import SwiftUI
+import AVFoundation
+import Speech
+import CoreGraphics
 
 struct SettingsView: View {
     @AppStorage(AIProvider.selectedProviderDefaultsKey) private var selectedProviderRaw: String = AIProvider.claude.rawValue
@@ -16,6 +19,7 @@ struct SettingsView: View {
     @AppStorage("meetingAutoTriggerPrompt") private var meetingAutoTriggerPrompt: String = "Based on the meeting so far, what should I say next? Be brief and direct."
     @AppStorage("meetingAutoOnSilence") private var meetingAutoOnSilence: Bool = true
     @StateObject private var meetingCapture = MeetingAudioCapture.shared
+    @State private var screenPermissionGranted: Bool?
 
     private var selectedProvider: Binding<AIProvider> {
         Binding(
@@ -37,6 +41,57 @@ struct SettingsView: View {
         }
         .frame(width: 560, height: 580)
         .padding(20)
+        .onAppear {
+            screenPermissionGranted = CGPreflightScreenCaptureAccess()
+        }
+    }
+
+    // MARK: - Permission status
+
+    private var screenPermissionTitle: String {
+        if meetingCapture.permissionDenied {
+            return "Screen & System Audio Recording permission denied"
+        }
+        if meetingCapture.isCapturing || meetingCapture.isStarting || screenPermissionGranted == true {
+            return "Screen & System Audio Recording permission granted"
+        }
+        return "Screen & System Audio Recording permission not granted yet"
+    }
+
+    private var screenPermissionIcon: String {
+        if meetingCapture.permissionDenied { return "exclamationmark.triangle.fill" }
+        if meetingCapture.isCapturing || meetingCapture.isStarting || screenPermissionGranted == true {
+            return "checkmark.shield.fill"
+        }
+        return "questionmark.circle.fill"
+    }
+
+    private var screenPermissionColor: Color {
+        if meetingCapture.permissionDenied { return .orange }
+        if meetingCapture.isCapturing || meetingCapture.isStarting || screenPermissionGranted == true {
+            return .green
+        }
+        return .secondary
+    }
+
+    private var microphonePermissionStatus: String {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return "Granted"
+        case .denied: return "Denied"
+        case .restricted: return "Restricted"
+        case .notDetermined: return "Not requested"
+        @unknown default: return "Unknown"
+        }
+    }
+
+    private var speechPermissionStatus: String {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: return "Granted"
+        case .denied: return "Denied"
+        case .restricted: return "Restricted"
+        case .notDetermined: return "Not requested"
+        @unknown default: return "Unknown"
+        }
     }
 
     private var generalTab: some View {
@@ -92,28 +147,42 @@ struct SettingsView: View {
         Form {
             Section("Permissions") {
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: meetingCapture.permissionDenied ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
-                        .foregroundStyle(meetingCapture.permissionDenied ? Color.orange : Color.green)
+                    Image(systemName: screenPermissionIcon)
+                        .foregroundStyle(screenPermissionColor)
                         .padding(.top, 2)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(meetingCapture.permissionDenied
-                             ? "Screen Recording permission required"
-                             : "Screen Recording permission granted (or not yet requested)")
+                        Text(screenPermissionTitle)
                             .font(.system(size: 12, weight: .medium))
                         Text("AskBar uses macOS Screen & System Audio Recording to listen to call audio. No screen pixels are read.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Button("Open Screen Recording Settings") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                                NSWorkspace.shared.open(url)
+                        Text("After granting permission, quit and reopen AskBar if capture still fails.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Button("Check permission") {
+                                screenPermissionGranted = CGPreflightScreenCaptureAccess()
+                                Task { _ = await meetingCapture.requestPermission() }
+                            }
+                            Button("Open Screen Recording Settings") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                                    NSWorkspace.shared.open(url)
+                                }
                             }
                         }
                     }
                 }
+                LabeledContent("Microphone", value: microphonePermissionStatus)
+                LabeledContent("Speech Recognition", value: speechPermissionStatus)
+                if meetingCapture.isStarting {
+                    Text("Starting Meeting Mode…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Section("Capture") {
                 Toggle(isOn: Binding(
-                    get: { meetingCapture.isCapturing },
+                    get: { meetingCapture.isCapturing || meetingCapture.isStarting },
                     set: { newValue in
                         Task {
                             if newValue { await meetingCapture.startCapture() }
@@ -127,6 +196,11 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+                if meetingCapture.isCapturingAllAudio && meetingCapture.isCapturing {
+                    Text("No supported meeting app was detected, so AskBar is listening to all system audio.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
                 Picker("Rolling buffer (context window)", selection: $meetingBufferDuration) {
                     Text("30 seconds").tag(30.0)
@@ -215,6 +289,10 @@ struct SettingsView: View {
         }
     }
 
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+    }
+
     private var aboutTab: some View {
         VStack(spacing: 12) {
             Image(systemName: "sparkle")
@@ -222,14 +300,16 @@ struct SettingsView: View {
                 .foregroundStyle(.tint)
             Text("AskBar")
                 .font(.title.bold())
-            Text("Version 1.0")
+            Text("Version \(appVersion)")
                 .foregroundStyle(.secondary)
             Text("A native macOS menu-bar AI assistant.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Link("GitHub", destination: URL(string: "https://github.com/")!)
-                .padding(.top, 6)
+            if let url = URL(string: "https://github.com/aryankinha/AskBar") {
+                Link("GitHub", destination: url)
+                    .padding(.top, 6)
+            }
             Spacer()
         }
         .padding(.top, 24)
@@ -240,6 +320,7 @@ private struct APIKeyRow: View {
     let provider: AIProvider
     @State private var key: String = ""
     @State private var selectedModel: String = ""
+    @State private var saveTask: Task<Void, Never>?
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -251,9 +332,21 @@ private struct APIKeyRow: View {
                     .font(.system(size: 13, weight: .semibold))
                 SecureField("API key", text: $key)
                     .textFieldStyle(.roundedBorder)
+                    .privacySensitive()
+                    .onSubmit { saveKey() }
                     .onChange(of: key) { _, newValue in
-                        UserDefaults.standard.set(newValue, forKey: provider.apiKeyDefaultsKey)
+                        // Debounce Keychain writes while the user is typing.
+                        saveTask?.cancel()
+                        let value = newValue
+                        saveTask = Task {
+                            try? await Task.sleep(for: .milliseconds(450))
+                            guard !Task.isCancelled else { return }
+                            APIKeyStore.setKey(value, for: provider)
+                        }
                     }
+                Text("Stored in the macOS Keychain")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
                 Picker("Model", selection: $selectedModel) {
                     ForEach(provider.availableModels, id: \.self) { model in
                         Text(model).tag(model)
@@ -268,6 +361,7 @@ private struct APIKeyRow: View {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
                     .padding(.top, 2)
+                    .help("A key is stored (not validated)")
             } else {
                 Image(systemName: "circle.dotted")
                     .foregroundStyle(.secondary)
@@ -279,7 +373,7 @@ private struct APIKeyRow: View {
             RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.04))
         )
         .onAppear {
-            key = UserDefaults.standard.string(forKey: provider.apiKeyDefaultsKey) ?? ""
+            key = APIKeyStore.key(for: provider) ?? ""
             let stored = UserDefaults.standard.string(forKey: provider.selectedModelDefaultsKey) ?? ""
             if provider.availableModels.contains(stored) {
                 selectedModel = stored
@@ -287,5 +381,14 @@ private struct APIKeyRow: View {
                 selectedModel = provider.defaultModel
             }
         }
+        .onDisappear {
+            saveKey()
+        }
+    }
+
+    private func saveKey() {
+        saveTask?.cancel()
+        saveTask = nil
+        APIKeyStore.setKey(key, for: provider)
     }
 }
