@@ -25,12 +25,12 @@ All releases: <https://github.com/aryankinha/AskBar/releases>
 - 6 providers: Claude, OpenAI, Groq, Gemini, OpenRouter, NVIDIA — with per-provider model picker
 - Streaming token-by-token responses
 - **Meeting Mode**: captures system audio from call apps via `ScreenCaptureKit`, transcribes it, and replies to each utterance inline in a unified chat thread. Optional auto-suggest on a timer.
-- All conversation in one scrolling thread (you / AI / them / auto-suggestions)
+- One scrolling thread for you / AI / them / auto-suggestions (the thread is visual: each request is currently independent)
 
 ## Requirements
 
 - macOS 14.0+
-- Xcode 15+
+- Xcode 26.3+ (the project uses synchronized folder groups)
 
 ## Build
 
@@ -39,6 +39,14 @@ Open `AskBar.xcodeproj` in Xcode and press ⌘R, or:
 ```bash
 xcodebuild -project AskBar.xcodeproj -scheme AskBar -configuration Release build
 ```
+
+## Test
+
+```bash
+xcodebuild -project AskBar.xcodeproj -scheme AskBar -destination 'platform=macOS' test
+```
+
+The unit suite covers provider catalogs, SSE/error parsing, Keychain storage and migration, transcript buffering, window geometry, and PCM audio conversion. ScreenCaptureKit, TCC prompts, and real microphone input are not exercised by automated tests.
 
 ## Package as DMG
 
@@ -68,14 +76,27 @@ Uses only macOS built-ins (`xcodebuild` + `hdiutil`). The DMG is written to `bui
    - OpenRouter — https://openrouter.ai/keys
    - NVIDIA — https://build.nvidia.com/
 
-Keys are stored in `UserDefaults` under `apiKey_<provider>`.
+Keys are stored in the **macOS Keychain**, not in the preferences file. Keys written by older AskBar builds are migrated automatically the first time they are read.
+
+## Privacy
+
+- **API keys** live in the Keychain and are sent only to the provider you select.
+- **Voice input and Meeting Mode** use Apple's `SFSpeechRecognizer`; audio may be processed on Apple's speech servers (on-device recognition is not forced).
+- **Meeting Mode** captures call audio through ScreenCaptureKit. If none of the supported call apps is running, it falls back to all system audio on the display; the UI shows a warning when that happens. AskBar excludes its own windows and audio from capture.
+- **Prompts and meeting context** are sent to the selected AI provider (Claude, OpenAI, Groq, Gemini, OpenRouter, or NVIDIA).
+
+## Known limitations
+
+- Requests are independent: the on-screen thread is visual and does not send prior turns as conversation history.
+- "Reply to each utterance" makes one paid API request per speaker pause. Turn it off in the Meeting Mode popover if you only want timer-based suggestions.
+- No launch-at-login, auto-update, or notarized distribution yet. The DMG is ad-hoc signed and Gatekeeper will warn on first launch.
 
 ## Usage
 
 - **⌘⇧Space** — toggle the bar
-- **⌘⇧V** — open the bar and immediately start dictation
+- **⌘⇧V** — open the bar and immediately start dictation (can be disabled in Settings)
 - **Return** — send the query
-- **Esc** — hide the bar
+- **Esc** — stop dictation and hide the bar
 - **Mic button** — dictate (auto-stops on silence, auto-sends after stop)
 - **Person-wave pill** — open Meeting Mode controls (listen, auto-respond per utterance, auto-suggest on a timer)
 - Drag the bar to reposition; the position is remembered
