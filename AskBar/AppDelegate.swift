@@ -5,13 +5,20 @@
 
 import AppKit
 import SwiftUI
+import Combine
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     var floatingWindowController: FloatingWindowController?
     private var settingsWindow: NSWindow?
     private var settingsBarWasVisible = false
     private var defaultsObserver: NSObjectProtocol?
+    private var cancellables = Set<AnyCancellable>()
+
+    private var showHideMenuItem: NSMenuItem?
+    private var meetingMenuItem: NSMenuItem?
+    private var resetMenuItem: NSMenuItem?
+    private var suggestionMenuItems: [NSMenuItem] = []
 
     deinit {
         if let defaultsObserver {
@@ -22,33 +29,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        // Status bar icon: a monochrome template so macOS tints it for the
-        // current menu-bar appearance.
+        // Status bar icon: Stealth-style waveform state so the menu bar shows
+        // whether AskBar is listening.
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            let image = NSImage(named: "MenuBarIcon")
-                ?? NSImage(systemSymbolName: "sparkle", accessibilityDescription: "AskBar")
-            image?.isTemplate = true
-            image?.size = NSSize(width: 18, height: 18)
-            button.image = image
             button.imageScaling = .scaleProportionallyDown
-            button.toolTip = "AskBar — ⌘⇧Space"
             button.setAccessibilityLabel("AskBar")
         }
 
         let menu = NSMenu()
-        let showItem = NSMenuItem(title: "Show AskBar", action: #selector(showBar), keyEquivalent: "")
+        menu.delegate = self
+        menu.autoenablesItems = false
+
+        let showItem = NSMenuItem(title: "Show AskBar", action: #selector(toggleBar), keyEquivalent: "")
         showItem.target = self
         menu.addItem(showItem)
+        showHideMenuItem = showItem
+
+        let meetingItem = NSMenuItem(title: "Start Meeting Mode", action: #selector(toggleMeetingMode), keyEquivalent: "")
+        meetingItem.target = self
+        menu.addItem(meetingItem)
+        meetingMenuItem = meetingItem
+
+        menu.addItem(NSMenuItem.separator())
+
+        for mode in SuggestionMode.allCases {
+            let action: Selector
+            switch mode {
+            case .reply: action = #selector(suggestReply)
+            case .recap: action = #selector(suggestRecap)
+            case .followUp: action = #selector(suggestFollowUp)
+            }
+            let item = NSMenuItem(title: "\(mode.label) (\(mode.hotkeyHint))", action: action, keyEquivalent: "")
+            item.target = self
+            item.isEnabled = false
+            menu.addItem(item)
+            suggestionMenuItems.append(item)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
+
         let resetItem = NSMenuItem(title: "Reset Bar Position", action: #selector(resetBarPosition), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
+        resetMenuItem = resetItem
+
         menu.addItem(NSMenuItem.separator())
+
         let quitItem = NSMenuItem(title: "Quit AskBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quitItem)
+
         item.menu = menu
         self.statusItem = item
 
@@ -57,15 +91,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.floatingWindowController = controller
         controller.showBar()
 
-        // Global hotkey (Carbon: no Accessibility permission required)
+        updateStatusItem()
+
+        // Global hotkeys (Carbon: no Accessibility permission required)
         HotkeyManager.shared.register(
             toggleCallback: { [weak self] in
-                self?.floatingWindowController?.toggleBar()
+                self?.toggleBar()
             },
             voiceSessionCallback: { [weak self] in
                 let enabled = (UserDefaults.standard.object(forKey: "voiceSessionShortcutEnabled") as? Bool) ?? true
-                guard enabled else { return }
-                self?.floatingWindowController?.startVoiceSessionFromShortcut()
+                guard enabled, let self, self.settingsWindow?.isVisible != true else { return }
+                self.floatingWindowController?.startVoiceSessionFromShortcut()
+                self.updateStatusItem()
+            },
+            suggestionCallback: { [weak self] mode in
+                self?.requestSuggestion(mode)
             }
         )
         applyVoiceSessionShortcutSetting()
@@ -76,6 +116,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ) { [weak self] _ in
             self?.applyVoiceSessionShortcutSetting()
         }
+
+        // Keep the waveform/slash state and menu commands in sync with the app.
+        MeetingAudioCapture.shared.$isCapturing
+            .merge(with: MeetingAudioCapture.shared.$isStarting)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateStatusItem() }
+            .store(in: &cancellables)
+
+        SpeechManager.shared.$isRecording
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateStatusItem() }
+            .store(in: &cancellables)
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem?.button else { return }
+        let meeting = MeetingAudioCapture.shared
+        let listening = meeting.isCapturing || SpeechManager.shared.isRecording
+        let symbol = listening ? "waveform" : "waveform.slash"
+        let image = NSImage(systemSymbolName: symbol,
+                            accessibilityDescription: listening ? "AskBar listening" : "AskBar idle")
+            ?? NSImage(systemSymbolName: "sparkle", accessibilityDescription: "AskBar")
+        image?.isTemplate = true
+        image?.size = NSSize(width: 18, height: 18)
+        button.image = image
+        button.toolTip = listening ? "AskBar — listening" : "AskBar — idle (⌘⇧Space)"
+        button.setAccessibilityLabel(listening ? "AskBar listening" : "AskBar idle")
+
+        showHideMenuItem?.title = floatingWindowController?.isBarVisible == true ? "Hide AskBar" : "Show AskBar"
+        showHideMenuItem?.isEnabled = settingsWindow?.isVisible != true
+        resetMenuItem?.isEnabled = settingsWindow?.isVisible != true
+
+        meetingMenuItem?.title = meeting.isCapturing
+            ? "Stop Meeting Mode"
+            : (meeting.isStarting ? "Starting Meeting Mode…" : "Start Meeting Mode")
+        meetingMenuItem?.isEnabled = !meeting.isStarting
+
+        for item in suggestionMenuItems {
+            item.isEnabled = meeting.isCapturing
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        updateStatusItem()
     }
 
     private func applyVoiceSessionShortcutSetting() {
@@ -83,8 +167,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         HotkeyManager.shared.setVoiceSessionEnabled(enabled)
     }
 
-    @objc func showBar() {
-        floatingWindowController?.showBar()
+    @objc private func toggleBar() {
+        guard settingsWindow?.isVisible != true else { return }
+        guard let controller = floatingWindowController else { return }
+        if controller.isBarVisible {
+            controller.hideBar()
+        } else {
+            controller.showBar()
+        }
+        updateStatusItem()
+    }
+
+    @objc private func toggleMeetingMode() {
+        Task { @MainActor in
+            let capture = MeetingAudioCapture.shared
+            if capture.isCapturing || capture.isStarting {
+                await capture.stopCapture()
+            } else {
+                await capture.startCapture()
+            }
+            updateStatusItem()
+        }
+    }
+
+    @objc private func suggestReply() {
+        requestSuggestion(.reply)
+    }
+
+    @objc private func suggestRecap() {
+        requestSuggestion(.recap)
+    }
+
+    @objc private func suggestFollowUp() {
+        requestSuggestion(.followUp)
+    }
+
+    private func requestSuggestion(_ mode: SuggestionMode) {
+        // Bring the bar forward so the answer is visible, but never on top of
+        // Settings (the bug that was just fixed).
+        if settingsWindow?.isVisible != true {
+            floatingWindowController?.showBar()
+        }
+        NotificationCenter.default.post(name: .askBarSuggestionRequested, object: mode)
+        updateStatusItem()
     }
 
     @objc func openSettings() {
@@ -114,6 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        updateStatusItem()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -121,11 +247,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               window === settingsWindow else { return }
         if settingsBarWasVisible {
             settingsBarWasVisible = false
-            floatingWindowController?.showBar()
+            // Wait until the Settings window has finished closing; showing the
+            // panel from inside windowWillClose can be undone by the close.
+            DispatchQueue.main.async { [weak self] in
+                self?.floatingWindowController?.showBar()
+                self?.updateStatusItem()
+            }
+        } else {
+            updateStatusItem()
         }
     }
 
     @objc func resetBarPosition() {
+        guard settingsWindow?.isVisible != true else { return }
         floatingWindowController?.resetPosition()
+        updateStatusItem()
     }
 }

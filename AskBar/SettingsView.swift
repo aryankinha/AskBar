@@ -121,6 +121,20 @@ struct SettingsView: View {
                     }
                 }
             }
+            Section("Meeting suggestions") {
+                ForEach(SuggestionMode.allCases) { mode in
+                    HStack {
+                        Label(mode.label, systemImage: mode.systemImage)
+                        Spacer()
+                        Text(mode.hotkeyHint)
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text("Global shortcuts work while Meeting Mode is listening.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Section("Microphone") {
                 Toggle(isOn: $micAutoStop) {
                     VStack(alignment: .leading, spacing: 2) {

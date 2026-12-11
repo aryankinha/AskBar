@@ -70,6 +70,7 @@ final class MeetingAudioCapture: NSObject, ObservableObject {
     // MARK: - Published state
     @Published var isCapturing: Bool = false
     @Published var rollingTranscript: String = ""
+    @Published private(set) var livePartial: String = ""
     @Published var permissionDenied: Bool = false
     @Published var lastError: String = ""
     @Published private(set) var isStarting: Bool = false
@@ -314,6 +315,7 @@ final class MeetingAudioCapture: NSObject, ObservableObject {
 
         lastPartialText = ""
         emittedPrefixForCurrentRequest = ""
+        livePartial = ""
         lastPartialChangeAt = Date()
         requestStartedAt = Date()
 
@@ -339,6 +341,7 @@ final class MeetingAudioCapture: NSObject, ObservableObject {
                     let isFinal = result.isFinal
                     if isFinal {
                         // Flush whatever new text we haven't emitted yet.
+                        self.livePartial = ""
                         self.flushUtterance(currentText: text, restart: self.isCapturing)
                     } else {
                         if text != self.lastPartialText {
@@ -346,6 +349,7 @@ final class MeetingAudioCapture: NSObject, ObservableObject {
                             self.lastPartialChangeAt = Date()
                             if !text.isEmpty { self.lastError = "" }
                         }
+                        self.livePartial = text
                         // Show partial in the rolling buffer too so the live
                         // preview feels responsive.
                         self.rollingTranscript = self.bufferText(appendingPartial: text)
@@ -379,6 +383,7 @@ final class MeetingAudioCapture: NSObject, ObservableObject {
         recognitionTask = nil
         recognitionRequest = nil
         meetingAudioRequestBox.set(nil)
+        livePartial = ""
         lastPartialText = ""
         emittedPrefixForCurrentRequest = ""
     }
@@ -409,6 +414,7 @@ final class MeetingAudioCapture: NSObject, ObservableObject {
     }
 
     private func flushUtterance(currentText: String, restart: Bool, publish: Bool = true) {
+        livePartial = ""
         let newPortion = String(currentText.dropFirst(emittedPrefixForCurrentRequest.count))
         let trimmed = newPortion.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {

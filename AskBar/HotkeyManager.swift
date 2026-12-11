@@ -17,23 +17,32 @@ final class HotkeyManager {
 
     private var toggleCallback: (() -> Void)?
     private var voiceSessionCallback: (() -> Void)?
+    private var suggestionCallback: ((SuggestionMode) -> Void)?
 
     private var toggleHotKeyRef: EventHotKeyRef?
     private var voiceHotKeyRef: EventHotKeyRef?
+    private var replyHotKeyRef: EventHotKeyRef?
+    private var recapHotKeyRef: EventHotKeyRef?
+    private var followUpHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var voiceSessionEnabled = true
 
     // Distinct 4-char IDs so the global event handler knows which fired.
     private let toggleHotKeyID: UInt32 = 0x41534B31 // 'ASK1'
     private let voiceHotKeyID:  UInt32 = 0x41534B32 // 'ASK2'
+    private let replyHotKeyID:  UInt32 = 0x41534B33 // 'ASK3'
+    private let recapHotKeyID:  UInt32 = 0x41534B34 // 'ASK4'
+    private let followUpHotKeyID: UInt32 = 0x41534B35 // 'ASK5'
     private let signature:      OSType = 0x41534B72 // 'ASKr'
 
     private init() {}
 
     func register(toggleCallback: @escaping () -> Void,
-                  voiceSessionCallback: @escaping () -> Void) {
+                  voiceSessionCallback: @escaping () -> Void,
+                  suggestionCallback: @escaping (SuggestionMode) -> Void) {
         self.toggleCallback = toggleCallback
         self.voiceSessionCallback = voiceSessionCallback
+        self.suggestionCallback = suggestionCallback
 
         installEventHandlerIfNeeded()
         registerHotKeys()
@@ -107,6 +116,24 @@ final class HotkeyManager {
         if voiceSessionEnabled {
             registerVoiceHotKey()
         }
+
+        // Ported from Stealth's interaction model, but with Shift added so these
+        // do not collide with Stealth's own ⌥Space / ⌥R / ⌥F if both apps run.
+        registerHotKey(keyCode: UInt32(kVK_Space),
+                       modifiers: UInt32(optionKey | shiftKey),
+                       id: replyHotKeyID,
+                       ref: &replyHotKeyRef,
+                       label: "⌥⇧Space (suggest reply)")
+        registerHotKey(keyCode: UInt32(kVK_ANSI_R),
+                       modifiers: UInt32(optionKey | shiftKey),
+                       id: recapHotKeyID,
+                       ref: &recapHotKeyRef,
+                       label: "⌥⇧R (recap)")
+        registerHotKey(keyCode: UInt32(kVK_ANSI_F),
+                       modifiers: UInt32(optionKey | shiftKey),
+                       id: followUpHotKeyID,
+                       ref: &followUpHotKeyRef,
+                       label: "⌥⇧F (follow-up)")
     }
 
     private func registerVoiceHotKey() {
@@ -157,6 +184,12 @@ final class HotkeyManager {
                 self.toggleCallback?()
             case self.voiceHotKeyID:
                 self.voiceSessionCallback?()
+            case self.replyHotKeyID:
+                self.suggestionCallback?(.reply)
+            case self.recapHotKeyID:
+                self.suggestionCallback?(.recap)
+            case self.followUpHotKeyID:
+                self.suggestionCallback?(.followUp)
             default:
                 break
             }
@@ -166,6 +199,9 @@ final class HotkeyManager {
     deinit {
         if let ref = toggleHotKeyRef { UnregisterEventHotKey(ref) }
         if let ref = voiceHotKeyRef  { UnregisterEventHotKey(ref) }
+        if let ref = replyHotKeyRef { UnregisterEventHotKey(ref) }
+        if let ref = recapHotKeyRef { UnregisterEventHotKey(ref) }
+        if let ref = followUpHotKeyRef { UnregisterEventHotKey(ref) }
         if let handler = eventHandlerRef { RemoveEventHandler(handler) }
     }
 }

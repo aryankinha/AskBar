@@ -47,7 +47,7 @@ struct BarView: View {
     private var isLoading: Bool { !activeStreamIDs.isEmpty }
 
     // MARK: Speech (mic) and meeting (call audio)
-    @StateObject private var speechManager = SpeechManager()
+    @StateObject private var speechManager = SpeechManager.shared
     @StateObject private var meetingModeCapture = MeetingAudioCapture.shared
     @State private var pulse: Bool = false
     @State private var suppressNextAutoSend: Bool = false
@@ -127,6 +127,10 @@ struct BarView: View {
             DispatchQueue.main.async { composerFocused = true }
         }
         .onReceive(meetingModeCapture.utterancePublisher) { handleIncomingUtterance($0) }
+        .onReceive(NotificationCenter.default.publisher(for: .askBarSuggestionRequested)) { note in
+            guard let mode = note.object as? SuggestionMode else { return }
+            sendSuggestion(mode: mode)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .askBarStartVoiceSession)) { _ in
             startVoiceSession()
         }
@@ -407,24 +411,37 @@ struct BarView: View {
 
             Divider()
 
-            Button {
-                meetingPopoverOpen = false
-                sendSuggestion(isAuto: false)
-            } label: {
-                HStack {
-                    Image(systemName: "sparkles")
-                    Text("Suggest a reply now")
-                    Spacer()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Ask for help")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    ForEach(SuggestionMode.allCases) { mode in
+                        Button {
+                            meetingPopoverOpen = false
+                            sendSuggestion(mode: mode)
+                        } label: {
+                            VStack(spacing: 3) {
+                                Image(systemName: mode.systemImage)
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(mode.label)
+                                    .font(.system(size: 10, weight: .medium))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.primary.opacity(0.08))
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!meetingModeCapture.isCapturing || isLoading)
+                        .opacity(meetingModeCapture.isCapturing && !isLoading ? 1 : 0.45)
+                        .help("\(mode.hotkeyHint) — \(mode.label)")
+                    }
                 }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white)
-                .padding(.vertical, 6)
-                .padding(.horizontal, 10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor))
             }
-            .buttonStyle(.plain)
-            .disabled(!meetingModeCapture.isCapturing || isLoading)
-            .opacity(meetingModeCapture.isCapturing && !isLoading ? 1 : 0.5)
 
             if !meetingModeCapture.lastError.isEmpty {
                 Text(meetingModeCapture.lastError)
@@ -528,6 +545,9 @@ struct BarView: View {
                         ForEach(messages) { message in
                             messageBubble(message).id(message.id)
                         }
+                        if meetingModeCapture.isCapturing, !meetingModeCapture.livePartial.isEmpty {
+                            livePartialRow
+                        }
                         Color.clear.frame(height: 1).id("threadBottom")
                     }
                     .padding(.horizontal, 12)
@@ -540,6 +560,14 @@ struct BarView: View {
                     // Token-by-token updates can fire hundreds of times per
                     // answer; keep the follow-the-stream effect without
                     // animating on every chunk.
+                    let now = Date()
+                    guard now.timeIntervalSince(lastAutoScrollAt) > 0.12 else { return }
+                    lastAutoScrollAt = now
+                    withAnimation(.linear(duration: 0.12)) {
+                        proxy.scrollTo("threadBottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: meetingModeCapture.livePartial) { _, _ in
                     let now = Date()
                     guard now.timeIntervalSince(lastAutoScrollAt) > 0.12 else { return }
                     lastAutoScrollAt = now
@@ -592,22 +620,31 @@ struct BarView: View {
         case .user:
             HStack {
                 Spacer(minLength: 60)
-                Text(msg.text)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.accentColor)
-                    )
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("YOU · \(clock(msg.timestamp))")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                    Text(msg.text)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.accentColor)
+                        )
+                }
             }
 
         case .assistant, .autoSuggestion:
             HStack(alignment: .top, spacing: 8) {
                 roleTag(msg.role == .autoSuggestion ? "AUTO" : "AI",
                         color: msg.isError ? .red : .accentColor)
+                Text(clock(msg.timestamp))
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 2)
                 Group {
                     if msg.text.isEmpty && msg.isStreaming {
                         HStack(spacing: 6) {
@@ -636,6 +673,10 @@ struct BarView: View {
         case .speaker:
             HStack(alignment: .top, spacing: 8) {
                 roleTag("THEM", color: .green)
+                Text(clock(msg.timestamp))
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 2)
                 Text(msg.text)
                     .font(.system(size: 12))
                     .foregroundStyle(Color(NSColor.labelColor))
@@ -647,6 +688,26 @@ struct BarView: View {
             .padding(.vertical, 4)
             .padding(.horizontal, 8)
         }
+    }
+
+    private var livePartialRow: some View {
+        HStack(alignment: .top, spacing: 8) {
+            roleTag("THEM", color: .green.opacity(0.55))
+            Text(meetingModeCapture.livePartial)
+                .font(.system(size: 12))
+                .italic()
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            ProgressView()
+                .scaleEffect(0.45)
+        }
+        .padding(.vertical, 4)
+        .padding(.horizontal, 8)
+    }
+
+    private func clock(_ date: Date) -> String {
+        date.formatted(date: .omitted, time: .shortened)
     }
 
     private func roleTag(_ label: String, color: Color) -> some View {
@@ -675,18 +736,37 @@ struct BarView: View {
         appendUserAndStreamReply(prompt: prompt, role: .assistant, hideUserBubble: false)
     }
 
-    private func sendSuggestion(isAuto: Bool) {
+    private func sendSuggestion(mode: SuggestionMode) {
+        guard meetingModeCapture.isCapturing else {
+            messages.append(ConversationMessage(role: .assistant,
+                                                text: "Start Meeting Mode first, then use \(mode.hotkeyHint) for \(mode.label.lowercased()).",
+                                                isStreaming: false,
+                                                isError: true,
+                                                timestamp: Date()))
+            return
+        }
+        guard !isLoading else { return }
+        let latestUtterance = messages.last(where: { $0.role == .speaker })?.text ?? ""
+        let context = meetingModeCapture.getContextForPrompt()
+        appendUserAndStreamReply(prompt: mode.userPrompt(latestUtterance: latestUtterance),
+                                 role: .autoSuggestion,
+                                 hideUserBubble: true,
+                                 systemPromptOverride: buildSystemPrompt(meetingContext: context))
+    }
+
+    private func sendAutoSuggestion() {
         let prompt = autoTriggerPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !isLoading else { return }
-        if isAuto { lastAutoTriggerAt = Date() }
+        lastAutoTriggerAt = Date()
         appendUserAndStreamReply(prompt: prompt,
-                                 role: isAuto ? .autoSuggestion : .assistant,
+                                 role: .autoSuggestion,
                                  hideUserBubble: true)
     }
 
     private func appendUserAndStreamReply(prompt: String,
                                           role: ConversationRole,
-                                          hideUserBubble: Bool) {
+                                          hideUserBubble: Bool,
+                                          systemPromptOverride: String? = nil) {
         if !hideUserBubble {
             messages.append(ConversationMessage(role: .user,
                                                 text: prompt,
@@ -703,8 +783,13 @@ struct BarView: View {
         let id = aiMsg.id
         activeStreamIDs.insert(id)
         let provider = selectedProvider
-        let meetingContext = meetingModeCapture.isCapturing ? meetingModeCapture.getContextForPrompt() : ""
-        let systemPrompt = buildSystemPrompt(meetingContext: meetingContext)
+        let systemPrompt: String
+        if let systemPromptOverride {
+            systemPrompt = systemPromptOverride
+        } else {
+            let meetingContext = meetingModeCapture.isCapturing ? meetingModeCapture.getContextForPrompt() : ""
+            systemPrompt = buildSystemPrompt(meetingContext: meetingContext)
+        }
 
         let task = Task { @MainActor in
             defer {
@@ -847,7 +932,7 @@ struct BarView: View {
                 let transcript = meetingModeCapture.rollingTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !transcript.isEmpty, transcript != lastAutoTriggerTranscript, !isLoading else { continue }
                 lastAutoTriggerTranscript = transcript
-                sendSuggestion(isAuto: true)
+                sendAutoSuggestion()
             }
         }
     }

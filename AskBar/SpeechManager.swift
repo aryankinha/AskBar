@@ -10,6 +10,8 @@ import AVFoundation
 
 @MainActor
 final class SpeechManager: ObservableObject {
+    static let shared = SpeechManager()
+
     @Published var transcript: String = ""
     @Published var isRecording: Bool = false
     @Published private(set) var isStarting: Bool = false
