@@ -21,6 +21,7 @@ final class HotkeyManager {
     private var toggleHotKeyRef: EventHotKeyRef?
     private var voiceHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
+    private var voiceSessionEnabled = true
 
     // Distinct 4-char IDs so the global event handler knows which fired.
     private let toggleHotKeyID: UInt32 = 0x41534B31 // 'ASK1'
@@ -36,6 +37,21 @@ final class HotkeyManager {
 
         installEventHandlerIfNeeded()
         registerHotKeys()
+    }
+
+    /// ⌘⇧V is only reserved while the feature is enabled. Otherwise it would
+    /// keep shadowing "Paste and Match Style" system-wide.
+    func setVoiceSessionEnabled(_ enabled: Bool) {
+        guard enabled != voiceSessionEnabled else { return }
+        voiceSessionEnabled = enabled
+        if enabled {
+            registerVoiceHotKey()
+        } else {
+            if let ref = voiceHotKeyRef {
+                UnregisterEventHotKey(ref)
+                voiceHotKeyRef = nil
+            }
+        }
     }
 
     // MARK: - Setup
@@ -88,6 +104,12 @@ final class HotkeyManager {
                        ref: &toggleHotKeyRef,
                        label: "⌘⇧Space (toggle)")
 
+        if voiceSessionEnabled {
+            registerVoiceHotKey()
+        }
+    }
+
+    private func registerVoiceHotKey() {
         // ⌘⇧V – new voice session
         registerHotKey(keyCode: UInt32(kVK_ANSI_V),
                        modifiers: UInt32(cmdKey | shiftKey),

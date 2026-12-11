@@ -10,6 +10,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     var floatingWindowController: FloatingWindowController?
     private var settingsWindow: NSWindow?
+    private var defaultsObserver: NSObjectProtocol?
+
+    deinit {
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -23,6 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        let showItem = NSMenuItem(title: "Show AskBar", action: #selector(showBar), keyEquivalent: "")
+        showItem.target = self
+        menu.addItem(showItem)
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
@@ -40,8 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.floatingWindowController = controller
         controller.showBar()
 
-        // Global hotkey
-        print("AskBar: Please grant Accessibility permission in System Settings > Privacy & Security > Accessibility for AskBar")
+        // Global hotkey (Carbon: no Accessibility permission required)
         HotkeyManager.shared.register(
             toggleCallback: { [weak self] in
                 self?.floatingWindowController?.toggleBar()
@@ -52,6 +61,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.floatingWindowController?.startVoiceSessionFromShortcut()
             }
         )
+        applyVoiceSessionShortcutSetting()
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.applyVoiceSessionShortcutSetting()
+        }
+    }
+
+    private func applyVoiceSessionShortcutSetting() {
+        let enabled = (UserDefaults.standard.object(forKey: "voiceSessionShortcutEnabled") as? Bool) ?? true
+        HotkeyManager.shared.setVoiceSessionEnabled(enabled)
+    }
+
+    @objc func showBar() {
+        floatingWindowController?.showBar()
     }
 
     @objc func openSettings() {
