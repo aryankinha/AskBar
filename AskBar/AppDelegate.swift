@@ -21,12 +21,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        // Status bar icon
+        // Status bar icon: a monochrome template so macOS tints it for the
+        // current menu-bar appearance.
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            let image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "AskBar")
-                ?? NSImage(systemSymbolName: "brain", accessibilityDescription: "AskBar")
+            let image = NSImage(named: "MenuBarIcon")
+                ?? NSImage(systemSymbolName: "sparkle", accessibilityDescription: "AskBar")
+            image?.isTemplate = true
+            image?.size = NSSize(width: 18, height: 18)
             button.image = image
+            button.imageScaling = .scaleProportionallyDown
+            button.toolTip = "AskBar — ⌘⇧Space"
+            button.setAccessibilityLabel("AskBar")
         }
 
         let menu = NSMenu()
