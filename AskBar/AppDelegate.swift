@@ -6,10 +6,11 @@
 import AppKit
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     var floatingWindowController: FloatingWindowController?
     private var settingsWindow: NSWindow?
+    private var settingsBarWasVisible = false
     private var defaultsObserver: NSObjectProtocol?
 
     deinit {
@@ -88,12 +89,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func openSettings() {
         if let window = settingsWindow {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            presentSettings(window)
             return
         }
         let hosting = NSHostingController(rootView: SettingsView())
         let window = NSWindow(contentViewController: hosting)
+        window.delegate = self
         window.sharingType = .none
         window.title = "AskBar Settings"
         window.styleMask = [.titled, .closable]
@@ -101,8 +102,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.isReleasedWhenClosed = false
         window.center()
         self.settingsWindow = window
+        presentSettings(window)
+    }
+
+    /// The floating bar sits above normal windows, so hide it while Settings is
+    /// on screen. Restore it when Settings closes if it was open beforehand.
+    private func presentSettings(_ window: NSWindow) {
+        if floatingWindowController?.isBarVisible == true {
+            settingsBarWasVisible = true
+            floatingWindowController?.hideBar()
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              window === settingsWindow else { return }
+        if settingsBarWasVisible {
+            settingsBarWasVisible = false
+            floatingWindowController?.showBar()
+        }
     }
 
     @objc func resetBarPosition() {

@@ -24,6 +24,8 @@ final class FloatingWindowController: NSObject, NSWindowDelegate {
     private var didMoveWhileExpanded = false
     private var terminationObserver: NSObjectProtocol?
 
+    var isBarVisible: Bool { panel.isVisible }
+
     override init() {
         let initialFrame = NSRect(x: 0, y: 0, width: 620, height: 60)
         self.panel = FloatingPanel(contentRect: initialFrame)
