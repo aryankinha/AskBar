@@ -26,6 +26,9 @@ final class HotkeyManager {
     private var followUpHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var voiceSessionEnabled = true
+    private var suggestionHotKeysSuspended = false
+
+    var suggestionHotkeysAreSuspended: Bool { suggestionHotKeysSuspended }
 
     // Distinct 4-char IDs so the global event handler knows which fired.
     private let toggleHotKeyID: UInt32 = 0x41534B31 // 'ASK1'
@@ -117,23 +120,7 @@ final class HotkeyManager {
             registerVoiceHotKey()
         }
 
-        // Ported from Stealth's interaction model, but with Shift added so these
-        // do not collide with Stealth's own ⌥Space / ⌥R / ⌥F if both apps run.
-        registerHotKey(keyCode: UInt32(kVK_Space),
-                       modifiers: UInt32(optionKey | shiftKey),
-                       id: replyHotKeyID,
-                       ref: &replyHotKeyRef,
-                       label: "⌥⇧Space (suggest reply)")
-        registerHotKey(keyCode: UInt32(kVK_ANSI_R),
-                       modifiers: UInt32(optionKey | shiftKey),
-                       id: recapHotKeyID,
-                       ref: &recapHotKeyRef,
-                       label: "⌥⇧R (recap)")
-        registerHotKey(keyCode: UInt32(kVK_ANSI_F),
-                       modifiers: UInt32(optionKey | shiftKey),
-                       id: followUpHotKeyID,
-                       ref: &followUpHotKeyRef,
-                       label: "⌥⇧F (follow-up)")
+        registerSuggestionHotKeys()
     }
 
     private func registerVoiceHotKey() {
@@ -143,6 +130,58 @@ final class HotkeyManager {
                        id: voiceHotKeyID,
                        ref: &voiceHotKeyRef,
                        label: "⌘⇧V (voice session)")
+    }
+
+    // MARK: - Suggestion hotkeys
+
+    /// Re-register the three suggestion hotkeys after the user records a new one.
+    func reloadSuggestionHotkeys() {
+        registerSuggestionHotKeys()
+    }
+
+    /// While the Settings recorder is listening, release all suggestion hotkeys so
+    /// pressing the current shortcut can actually reach the recorder.
+    func setSuggestionHotKeysSuspended(_ suspended: Bool) {
+        guard suspended != suggestionHotKeysSuspended else { return }
+        suggestionHotKeysSuspended = suspended
+        if suspended {
+            unregisterSuggestionHotKeys()
+        } else {
+            registerSuggestionHotKeys()
+        }
+    }
+
+    private func unregisterSuggestionHotKeys() {
+        if let ref = replyHotKeyRef { UnregisterEventHotKey(ref); replyHotKeyRef = nil }
+        if let ref = recapHotKeyRef { UnregisterEventHotKey(ref); recapHotKeyRef = nil }
+        if let ref = followUpHotKeyRef { UnregisterEventHotKey(ref); followUpHotKeyRef = nil }
+    }
+
+    private func registerSuggestionHotKeys() {
+        unregisterSuggestionHotKeys()
+        guard !suggestionHotKeysSuspended else { return }
+
+        let store = HotkeyStore.shared
+        let reply = store.combo(for: .reply)
+        registerHotKey(keyCode: reply.keyCode,
+                       modifiers: reply.modifiers,
+                       id: replyHotKeyID,
+                       ref: &replyHotKeyRef,
+                       label: "\(reply.display) (suggest reply)")
+
+        let recap = store.combo(for: .recap)
+        registerHotKey(keyCode: recap.keyCode,
+                       modifiers: recap.modifiers,
+                       id: recapHotKeyID,
+                       ref: &recapHotKeyRef,
+                       label: "\(recap.display) (recap)")
+
+        let followUp = store.combo(for: .followUp)
+        registerHotKey(keyCode: followUp.keyCode,
+                       modifiers: followUp.modifiers,
+                       id: followUpHotKeyID,
+                       ref: &followUpHotKeyRef,
+                       label: "\(followUp.display) (follow-up)")
     }
 
     private func registerHotKey(keyCode: UInt32,

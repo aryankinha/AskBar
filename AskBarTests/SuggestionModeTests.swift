@@ -3,11 +3,10 @@ import Testing
 
 @MainActor
 struct SuggestionModeTests {
-    @Test func everyModeHasLabelHotkeyAndIcon() {
+    @Test func everyModeHasLabelAndIcon() {
         #expect(SuggestionMode.allCases.count == 3)
         for mode in SuggestionMode.allCases {
             #expect(!mode.label.isEmpty)
-            #expect(!mode.hotkeyHint.isEmpty)
             #expect(!mode.systemImage.isEmpty)
             #expect(!mode.userPrompt(latestUtterance: "").isEmpty)
         }

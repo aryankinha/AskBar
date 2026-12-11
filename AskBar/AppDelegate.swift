@@ -60,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             case .recap: action = #selector(suggestRecap)
             case .followUp: action = #selector(suggestFollowUp)
             }
-            let item = NSMenuItem(title: "\(mode.label) (\(mode.hotkeyHint))", action: action, keyEquivalent: "")
+            let item = NSMenuItem(title: "\(mode.label) (\(HotkeyStore.shared.display(for: mode)))", action: action, keyEquivalent: "")
             item.target = self
             item.isEnabled = false
             menu.addItem(item)
@@ -128,6 +128,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.updateStatusItem() }
             .store(in: &cancellables)
+
+        // Re-register and relabel the suggestion hotkeys whenever Settings
+        // records a new shortcut.
+        HotkeyStore.shared.$combos
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                HotkeyManager.shared.reloadSuggestionHotkeys()
+                self?.updateStatusItem()
+            }
+            .store(in: &cancellables)
     }
 
     private func updateStatusItem() {
@@ -153,7 +163,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             : (meeting.isStarting ? "Starting Meeting Mode…" : "Start Meeting Mode")
         meetingMenuItem?.isEnabled = !meeting.isStarting
 
-        for item in suggestionMenuItems {
+        for (index, item) in suggestionMenuItems.enumerated() {
+            guard index < SuggestionMode.allCases.count else { continue }
+            let mode = SuggestionMode.allCases[index]
+            item.title = "\(mode.label) (\(HotkeyStore.shared.display(for: mode)))"
             item.isEnabled = meeting.isCapturing
         }
     }

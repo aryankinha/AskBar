@@ -25,7 +25,7 @@ All releases: <https://github.com/aryankinha/AskBar/releases>
 - 6 providers: Claude, OpenAI, Groq, Gemini, OpenRouter, NVIDIA — with per-provider model picker
 - Streaming token-by-token responses
 - **Meeting Mode**: captures system audio from call apps via `ScreenCaptureKit`, transcribes it, and replies to each utterance inline in a unified chat thread. Optional auto-suggest on a timer.
-- Hotkey-driven **Reply / Recap / Follow-up** modes while Meeting Mode is listening, with speaker-labelled, timestamped live transcript.
+- Hotkey-driven **Reply / Recap / Follow-up** modes while Meeting Mode is listening, with speaker-labelled, timestamped live transcript. Shortcuts are editable in Settings; defaults are ⌥Space, ⌥R, and ⌥F.
 - One scrolling thread for you / AI / them / auto-suggestions (the thread is visual: each request is currently independent)
 
 ## Requirements
@@ -90,6 +90,8 @@ The script creates an **AskBar Local Signing** certificate in your login keychai
 
 Keys are stored in the **macOS Keychain**, not in the preferences file. Keys written by older AskBar builds are migrated automatically the first time they are read.
 
+Each provider row has a **Test connection** button. It saves the key, sends one tiny request using the selected model, and reports whether the key/model work before you rely on them in a meeting.
+
 ## Privacy
 
 - **API keys** live in the Keychain and are sent only to the provider you select.
@@ -108,7 +110,7 @@ Keys are stored in the **macOS Keychain**, not in the preferences file. Keys wri
 
 - **⌘⇧Space** — toggle the bar
 - **⌘⇧V** — open the bar and immediately start dictation (can be disabled in Settings)
-- **⌥⇧Space / ⌥⇧R / ⌥⇧F** — while Meeting Mode is listening: Reply / Recap / Follow-up
+- **⌥Space / ⌥R / ⌥F** — while Meeting Mode is listening: Reply / Recap / Follow-up. Change these in Settings → General → Meeting suggestions.
 - **Return** — send the query
 - **Esc** — stop dictation and hide the bar
 - **Mic button** — dictate (auto-stops on silence, auto-sends after stop)

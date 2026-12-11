@@ -438,7 +438,7 @@ struct BarView: View {
                         .buttonStyle(.plain)
                         .disabled(!meetingModeCapture.isCapturing || isLoading)
                         .opacity(meetingModeCapture.isCapturing && !isLoading ? 1 : 0.45)
-                        .help("\(mode.hotkeyHint) — \(mode.label)")
+                        .help("\(HotkeyStore.shared.display(for: mode)) — \(mode.label)")
                     }
                 }
             }
@@ -739,7 +739,7 @@ struct BarView: View {
     private func sendSuggestion(mode: SuggestionMode) {
         guard meetingModeCapture.isCapturing else {
             messages.append(ConversationMessage(role: .assistant,
-                                                text: "Start Meeting Mode first, then use \(mode.hotkeyHint) for \(mode.label.lowercased()).",
+                                                text: "Start Meeting Mode first, then use \(HotkeyStore.shared.display(for: mode)) for \(mode.label.lowercased()).",
                                                 isStreaming: false,
                                                 isError: true,
                                                 timestamp: Date()))
@@ -973,6 +973,14 @@ struct EscapeKeyHandler: NSViewRepresentable {
                           window.isVisible,
                           window.isKeyWindow,
                           event.window === window else {
+                        // Suggestion hotkeys (⌥Space / ⌥R / ⌥F) normally also
+                        // insert their Option characters into the focused text
+                        // field. Consume the app-local copy; the Carbon hotkey
+                        // still delivers the suggestion.
+                        if !HotkeyManager.shared.suggestionHotkeysAreSuspended,
+                           HotkeyStore.shared.isSuggestionHotkey(event) {
+                            return nil
+                        }
                         return event
                     }
                     self.onEscape?()

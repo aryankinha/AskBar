@@ -31,14 +31,6 @@ enum SuggestionMode: String, CaseIterable, Identifiable {
         }
     }
 
-    var hotkeyHint: String {
-        switch self {
-        case .reply: return "⌥⇧Space"
-        case .recap: return "⌥⇧R"
-        case .followUp: return "⌥⇧F"
-        }
-    }
-
     func userPrompt(latestUtterance: String) -> String {
         switch self {
         case .reply:

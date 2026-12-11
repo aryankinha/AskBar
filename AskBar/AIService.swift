@@ -48,6 +48,26 @@ enum AIServiceFactory {
     static func apiKey(for provider: AIProvider) -> String? {
         APIKeyStore.key(for: provider)
     }
+
+    /// Verify a provider key and selected model with one tiny request. Used by
+    /// the per-provider "Test connection" button in Settings before the user
+    /// relies on the key in a real meeting.
+    static func testConnection(for provider: AIProvider) async throws {
+        guard apiKey(for: provider) != nil else {
+            throw AIServiceError.missingAPIKey(provider: provider.displayName)
+        }
+        let service = make(for: provider)
+        let stream = try await service.send(
+            prompt: "Reply with the single word OK.",
+            systemPrompt: "Reply with exactly the single word OK."
+        )
+        for try await chunk in stream {
+            if !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return
+            }
+        }
+        throw AIServiceError.invalidResponse
+    }
 }
 
 // Helper: read a streamed HTTP body as lines

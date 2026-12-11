@@ -19,6 +19,7 @@ struct SettingsView: View {
     @AppStorage("meetingAutoTriggerPrompt") private var meetingAutoTriggerPrompt: String = "Based on the meeting so far, what should I say next? Be brief and direct."
     @AppStorage("meetingAutoOnSilence") private var meetingAutoOnSilence: Bool = true
     @StateObject private var meetingCapture = MeetingAudioCapture.shared
+    @ObservedObject private var hotkeyStore = HotkeyStore.shared
     @State private var screenPermissionGranted: Bool?
 
     private var selectedProvider: Binding<AIProvider> {
@@ -43,6 +44,9 @@ struct SettingsView: View {
         .padding(20)
         .onAppear {
             screenPermissionGranted = CGPreflightScreenCaptureAccess()
+        }
+        .onDisappear {
+            HotkeyManager.shared.setSuggestionHotKeysSuspended(false)
         }
     }
 
@@ -123,15 +127,14 @@ struct SettingsView: View {
             }
             Section("Meeting suggestions") {
                 ForEach(SuggestionMode.allCases) { mode in
-                    HStack {
-                        Label(mode.label, systemImage: mode.systemImage)
-                        Spacer()
-                        Text(mode.hotkeyHint)
-                            .font(.system(.body, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
+                    SuggestionHotkeyRow(mode: mode, store: hotkeyStore)
                 }
-                Text("Global shortcuts work while Meeting Mode is listening.")
+                Button("Reset suggestion hotkeys") {
+                    hotkeyStore.resetAll()
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+                Text("Click a shortcut and press a new combination. Defaults: Reply ⌥Space, Recap ⌥R, Follow-up ⌥F. Shortcuts work while Meeting Mode is listening.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -330,11 +333,51 @@ struct SettingsView: View {
     }
 }
 
+private struct SuggestionHotkeyRow: View {
+    let mode: SuggestionMode
+    @ObservedObject var store: HotkeyStore
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Label(mode.label, systemImage: mode.systemImage)
+                Spacer()
+                HotkeyRecorderView(
+                    combo: store.combo(for: mode),
+                    onRecorded: { combo in
+                        if let validation = store.validationError(for: combo, excluding: mode) {
+                            error = validation
+                            return false
+                        }
+                        let accepted = store.set(combo, for: mode)
+                        if accepted { error = nil }
+                        return accepted
+                    },
+                    onRecordingChanged: { recording in
+                        HotkeyManager.shared.setSuggestionHotKeysSuspended(recording)
+                    }
+                )
+                .frame(width: 150, height: 24)
+            }
+            if let error {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+}
+
 private struct APIKeyRow: View {
     let provider: AIProvider
     @State private var key: String = ""
     @State private var selectedModel: String = ""
     @State private var saveTask: Task<Void, Never>?
+    @State private var isTesting = false
+    @State private var testSucceeded: Bool?
+    @State private var testMessage: String?
+    @State private var testTask: Task<Void, Never>?
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -347,8 +390,10 @@ private struct APIKeyRow: View {
                 SecureField("API key", text: $key)
                     .textFieldStyle(.roundedBorder)
                     .privacySensitive()
+                    .disabled(isTesting)
                     .onSubmit { saveKey() }
                     .onChange(of: key) { _, newValue in
+                        resetTestResult()
                         // Debounce Keychain writes while the user is typing.
                         saveTask?.cancel()
                         let value = newValue
@@ -367,8 +412,35 @@ private struct APIKeyRow: View {
                     }
                 }
                 .pickerStyle(.menu)
+                .disabled(isTesting)
                 .onChange(of: selectedModel) { _, newValue in
+                    resetTestResult()
                     UserDefaults.standard.set(newValue, forKey: provider.selectedModelDefaultsKey)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        runConnectionTest()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isTesting {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(isTesting ? "Testing…" : "Test connection")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isTesting || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("Sends one tiny request using this key and the selected model.")
+
+                    if !isTesting, let testMessage {
+                        Text(testMessage)
+                            .font(.caption)
+                            .foregroundStyle(testSucceeded == true ? Color.green : Color.red)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             if !key.isEmpty {
@@ -396,8 +468,47 @@ private struct APIKeyRow: View {
             }
         }
         .onDisappear {
+            testTask?.cancel()
             saveKey()
         }
+    }
+
+    private func runConnectionTest() {
+        saveKey()
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, APIKeyStore.key(for: provider) == trimmed else {
+            isTesting = false
+            testSucceeded = false
+            testMessage = "Enter and save a valid API key first."
+            return
+        }
+
+        testTask?.cancel()
+        isTesting = true
+        testSucceeded = nil
+        testMessage = nil
+        testTask = Task {
+            do {
+                try await AIServiceFactory.testConnection(for: provider)
+                guard !Task.isCancelled else { return }
+                isTesting = false
+                testSucceeded = true
+                testMessage = "Working"
+            } catch {
+                guard !Task.isCancelled else { return }
+                isTesting = false
+                testSucceeded = false
+                testMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func resetTestResult() {
+        testTask?.cancel()
+        testTask = nil
+        isTesting = false
+        testSucceeded = nil
+        testMessage = nil
     }
 
     private func saveKey() {
