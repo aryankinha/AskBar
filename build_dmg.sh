@@ -41,8 +41,15 @@ if [ ! -d "$APP_PATH" ]; then
   exit 1
 fi
 
-echo "▶︎ Signing the app (ad-hoc, hardened runtime, audio-input entitlement)…"
-codesign --force --sign - \
+echo "▶︎ Signing the app…"
+SIGN_ID="-"
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "AskBar Local Signing"; then
+  SIGN_ID="AskBar Local Signing"
+  echo "  Using stable identity 'AskBar Local Signing' (permissions persist across rebuilds)."
+else
+  echo "  Signing ad-hoc. Run ./setup-signing.sh once to keep Screen/Mic/Speech permissions across rebuilds."
+fi
+codesign --force --sign "$SIGN_ID" \
   --options runtime \
   --entitlements "$PROJECT_DIR/AskBar/AskBar.entitlements" \
   "$APP_PATH"

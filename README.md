@@ -25,6 +25,7 @@ All releases: <https://github.com/aryankinha/AskBar/releases>
 - 6 providers: Claude, OpenAI, Groq, Gemini, OpenRouter, NVIDIA — with per-provider model picker
 - Streaming token-by-token responses
 - **Meeting Mode**: captures system audio from call apps via `ScreenCaptureKit`, transcribes it, and replies to each utterance inline in a unified chat thread. Optional auto-suggest on a timer.
+- Hotkey-driven **Reply / Recap / Follow-up** modes while Meeting Mode is listening, with speaker-labelled, timestamped live transcript.
 - One scrolling thread for you / AI / them / auto-suggestions (the thread is visual: each request is currently independent)
 
 ## Requirements
@@ -56,6 +57,17 @@ The unit suite covers provider catalogs, SSE/error parsing, Keychain storage and
 
 Uses only macOS built-ins (`xcodebuild` + `hdiutil`). The DMG is written to `build/AskBar.dmg`.
 
+## Keep permissions across rebuilds (recommended)
+
+macOS ties Screen Recording, Microphone, and Speech grants to the app's code signature. Ad-hoc rebuilds create a new signature, so macOS can ask again. Create a one-time local signing identity:
+
+```bash
+sudo ./setup-signing.sh
+./build_dmg.sh
+```
+
+The script creates an **AskBar Local Signing** certificate in your login keychain. `build_dmg.sh` detects it automatically and uses it for every build. This is adapted from Stealth's MIT-licensed signing setup.
+
 ## First-launch permissions
 
 1. **Microphone** + **Speech Recognition** — prompted the first time you tap the mic. Approve both.
@@ -66,7 +78,7 @@ Uses only macOS built-ins (`xcodebuild` + `hdiutil`). The DMG is written to `bui
 > The hotkey uses the Carbon API and does **not** require Accessibility permission.
 ## Configure API keys
 
-1. Click the **sparkle** icon in the menu bar → **Settings…**
+1. Click the **waveform** icon in the menu bar → **Settings…**
 2. Open the **API Keys** tab.
 3. Paste your key for any/all of:
    - Claude — https://console.anthropic.com/
@@ -88,6 +100,7 @@ Keys are stored in the **macOS Keychain**, not in the preferences file. Keys wri
 ## Known limitations
 
 - Requests are independent: the on-screen thread is visual and does not send prior turns as conversation history.
+- Meeting Mode transcribes the other side of the call; your microphone is used for dictation, not as a continuous "You" meeting track yet.
 - "Reply to each utterance" makes one paid API request per speaker pause. Turn it off in the Meeting Mode popover if you only want timer-based suggestions.
 - No launch-at-login, auto-update, or notarized distribution yet. The DMG is ad-hoc signed and Gatekeeper will warn on first launch.
 
@@ -95,6 +108,7 @@ Keys are stored in the **macOS Keychain**, not in the preferences file. Keys wri
 
 - **⌘⇧Space** — toggle the bar
 - **⌘⇧V** — open the bar and immediately start dictation (can be disabled in Settings)
+- **⌥⇧Space / ⌥⇧R / ⌥⇧F** — while Meeting Mode is listening: Reply / Recap / Follow-up
 - **Return** — send the query
 - **Esc** — stop dictation and hide the bar
 - **Mic button** — dictate (auto-stops on silence, auto-sends after stop)
