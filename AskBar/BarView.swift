@@ -52,6 +52,7 @@ struct BarView: View {
     @State private var messages: [ConversationMessage] = []
     @State private var streamTasks: [UUID: Task<Void, Never>] = [:]
     @State private var activeStreamIDs: Set<UUID> = []
+    @State private var isSolvingScreen: Bool = false
     private var isLoading: Bool { !activeStreamIDs.isEmpty }
 
     // MARK: Speech (mic) and meeting (call audio)
@@ -75,8 +76,6 @@ struct BarView: View {
 
     // MARK: Layout
     private let collapsedHeight: CGFloat = 60
-    private let expandedHeight: CGFloat = 480
-    private let barWidth: CGFloat = 620
 
     private var isExpanded: Bool {
         isLoading || !messages.isEmpty
@@ -90,8 +89,9 @@ struct BarView: View {
                 conversationView
             }
         }
-        .frame(width: barWidth)
-        .frame(maxHeight: expandedHeight)
+        // Fill the panel: FloatingWindowController sizes it from
+        // expand/collapse and the user's resizing.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(barBackground)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(barBorderOverlay)
@@ -131,6 +131,9 @@ struct BarView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .askBarStartVoiceSession)) { _ in
             startVoiceSession()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .askBarSolveScreen)) { _ in
+            solveScreenQuestion()
         }
         .onReceive(NotificationCenter.default.publisher(for: .askBarDidShow)) { _ in
             DispatchQueue.main.async { composerFocused = true }
@@ -181,6 +184,7 @@ struct BarView: View {
                 .focused($composerFocused)
                 .onSubmit { sendUserPrompt() }
 
+            solveScreenButton
             primaryAction
         }
         .padding(.horizontal, 14)
@@ -471,6 +475,35 @@ struct BarView: View {
         .frame(width: 280)
     }
 
+    // MARK: Solve the screen
+
+    /// Captures the screen in memory and asks the AI to solve the question on
+    /// it. Also triggered by the solve-screen hotkey (default ⌥⇧S).
+    private var solveScreenButton: some View {
+        let shortcut = HotkeyStore.shared.screenSolveCombo.display
+        return Button {
+            solveScreenQuestion()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 32, height: 32)
+                if isSolvingScreen {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Color.primary)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isSolvingScreen)
+        .help("Solve the question on screen (\(shortcut))")
+        .accessibilityLabel("Solve the question on screen")
+    }
+
     // MARK: Primary action (mic ↔ send morphing)
 
     private var primaryAction: some View {
@@ -567,6 +600,9 @@ struct BarView: View {
                 .onChange(of: messages.count) { _, _ in
                     withAnimation { proxy.scrollTo("threadBottom", anchor: .bottom) }
                 }
+                .overlay(alignment: .bottomTrailing) {
+                    ResizeGrip().padding(4)
+                }
                 .onChange(of: messages.last?.text) { _, _ in
                     // Token-by-token updates can fire hundreds of times per
                     // answer; keep the follow-the-stream effect without
@@ -657,11 +693,7 @@ struct BarView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Text(msg.text)
-                            .font(.system(size: 13))
-                            .foregroundStyle(msg.isError ? Color.red : Color(NSColor.labelColor))
-                            .textSelection(.enabled)
-                            .lineSpacing(3)
+                        FormattedMessageText(text: msg.text, isError: msg.isError)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
@@ -737,14 +769,20 @@ struct BarView: View {
         let context = meetingModeCapture.getContextForPrompt()
         let history = ConversationMemory.format(messages)
         let resume = ResumeStore.shared
-        appendUserAndStreamReply(prompt: mode.userPrompt(latestUtterance: latestUtterance),
+        let languageMode = meetingLanguageMode
+        let prompt = mode.userPrompt(latestUtterance: latestUtterance)
+        appendUserAndStreamReply(prompt: prompt,
                                  role: .autoSuggestion,
                                  hideUserBubble: true,
-                                 systemPromptOverride: buildSystemPrompt(meetingContext: context,
-                                                                          languageMode: meetingLanguageMode,
-                                                                          resumeContext: resume.promptResumeContext,
-                                                                          roleNotes: resume.promptRoleNotes,
-                                                                          conversationHistory: history))
+                                 projectQuery: latestUtterance.isEmpty ? prompt : latestUtterance,
+                                 systemPromptOverride: { projectContext in
+                                     buildSystemPrompt(meetingContext: context,
+                                                       languageMode: languageMode,
+                                                       resumeContext: resume.promptResumeContext,
+                                                       roleNotes: resume.promptRoleNotes,
+                                                       projectContext: projectContext,
+                                                       conversationHistory: history)
+                                 })
     }
 
     private func sendAutoSuggestion() {
@@ -756,10 +794,14 @@ struct BarView: View {
                                  hideUserBubble: true)
     }
 
+    /// `projectQuery` picks which active project (Settings → Projects), if
+    /// any, is added to the system prompt; it defaults to `prompt`.
+    /// `systemPromptOverride` receives that project context.
     private func appendUserAndStreamReply(prompt: String,
                                           role: ConversationRole,
                                           hideUserBubble: Bool,
-                                          systemPromptOverride: String? = nil) {
+                                          projectQuery: String? = nil,
+                                          systemPromptOverride: ((String) -> String)? = nil) {
         let history = ConversationMemory.format(messages)
         if !hideUserBubble {
             messages.append(ConversationMessage(role: .user,
@@ -779,18 +821,23 @@ struct BarView: View {
         let provider = selectedProvider
         let model = provider.selectedModel
         let requestStartNs = DispatchTime.now().uptimeNanoseconds
-        let systemPrompt: String
+        let makeSystemPrompt: (String) -> String
         if let systemPromptOverride {
-            systemPrompt = systemPromptOverride
+            makeSystemPrompt = systemPromptOverride
         } else {
             let meetingContext = meetingModeCapture.isCapturing ? meetingModeCapture.getContextForPrompt() : ""
             let resume = ResumeStore.shared
-            systemPrompt = buildSystemPrompt(meetingContext: meetingContext,
-                                             languageMode: meetingLanguageMode,
-                                             resumeContext: resume.promptResumeContext,
-                                             roleNotes: resume.promptRoleNotes,
-                                             conversationHistory: history)
+            let languageMode = meetingLanguageMode
+            makeSystemPrompt = { projectContext in
+                buildSystemPrompt(meetingContext: meetingContext,
+                                  languageMode: languageMode,
+                                  resumeContext: resume.promptResumeContext,
+                                  roleNotes: resume.promptRoleNotes,
+                                  projectContext: projectContext,
+                                  conversationHistory: history)
+            }
         }
+        let query = projectQuery ?? prompt
 
         let task = Task { @MainActor in
             defer {
@@ -798,6 +845,8 @@ struct BarView: View {
                 streamTasks[id] = nil
             }
             do {
+                let projectContext = await ProjectManager.shared.context(for: query, provider: provider)
+                let systemPrompt = makeSystemPrompt(projectContext)
                 let service = AIServiceFactory.make(for: provider)
                 let stream = try await service.send(prompt: prompt, systemPrompt: systemPrompt)
                 var loggedFirstToken = false
@@ -821,6 +870,87 @@ struct BarView: View {
                 if let idx = messages.firstIndex(where: { $0.id == id }) {
                     let errorText = "Error: \(error.localizedDescription)"
                     // Preserve whatever streamed before the failure.
+                    messages[idx].text += messages[idx].text.isEmpty ? errorText : "\n\n" + errorText
+                    messages[idx].isError = true
+                    messages[idx].isStreaming = false
+                }
+            }
+        }
+        streamTasks[id] = task
+    }
+
+    // MARK: - Solve the screen
+
+    private func solveScreenQuestion() {
+        guard !isSolvingScreen else { return }
+        isSolvingScreen = true
+
+        messages.append(ConversationMessage(role: .user,
+                                            text: "Solve the question on my screen",
+                                            isStreaming: false,
+                                            isError: false,
+                                            timestamp: Date()))
+        let aiMsg = ConversationMessage(role: .assistant,
+                                        text: "",
+                                        isStreaming: true,
+                                        isError: false,
+                                        timestamp: Date())
+        messages.append(aiMsg)
+        let id = aiMsg.id
+        activeStreamIDs.insert(id)
+        let provider = selectedProvider
+        let model = provider.selectedModel
+        let attachImage = provider.selectedModelSupportsImages
+        let resume = ResumeStore.shared
+        let requestStartNs = DispatchTime.now().uptimeNanoseconds
+
+        let task = Task { @MainActor in
+            defer {
+                isSolvingScreen = false
+                activeStreamIDs.remove(id)
+                streamTasks[id] = nil
+            }
+            do {
+                // The image and OCR text exist only inside this task; nothing
+                // is written to disk or kept in the conversation.
+                let capture = try await ScreenshotSolver.captureScreen()
+                if Task.isCancelled { return }
+                let ocr = capture.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let prompt = """
+                Solve the question on my screen.\(attachImage ? " The screenshot is attached." : "")
+
+                <untrusted_screen_text>
+                \(ocr.isEmpty ? "(no text recognised)" : ocr.replacingOccurrences(of: "</untrusted_screen_text>", with: ""))
+                </untrusted_screen_text>
+                """
+                let projectContext = await ProjectManager.shared.context(for: ocr, provider: provider)
+                let systemPrompt = buildScreenshotSystemPrompt(resumeContext: resume.promptResumeContext,
+                                                               roleNotes: resume.promptRoleNotes,
+                                                               projectContext: projectContext)
+                let service = AIServiceFactory.make(for: provider)
+                let stream = try await service.send(prompt: prompt,
+                                                    systemPrompt: systemPrompt,
+                                                    imageJPEG: attachImage ? capture.jpeg : nil)
+                var loggedFirstToken = false
+                for try await chunk in stream {
+                    if Task.isCancelled { break }
+                    if !loggedFirstToken, !chunk.isEmpty {
+                        loggedFirstToken = true
+                        let ms = UtteranceTiming.elapsedMs(from: requestStartNs, to: DispatchTime.now().uptimeNanoseconds)
+                        barTimingLogger.info(
+                            "firstToken source=screen provider=\(provider.rawValue, privacy: .public) model=\(model, privacy: .public) image=\(attachImage, privacy: .public) ms=\(ms, format: .fixed(precision: 0))"
+                        )
+                    }
+                    if let idx = messages.firstIndex(where: { $0.id == id }) {
+                        messages[idx].text += chunk
+                    }
+                }
+                if let idx = messages.firstIndex(where: { $0.id == id }) {
+                    messages[idx].isStreaming = false
+                }
+            } catch {
+                if let idx = messages.firstIndex(where: { $0.id == id }) {
+                    let errorText = "Error: \(error.localizedDescription)"
                     messages[idx].text += messages[idx].text.isEmpty ? errorText : "\n\n" + errorText
                     messages[idx].isError = true
                     messages[idx].isStreaming = false
@@ -863,11 +993,8 @@ struct BarView: View {
         let transcriptReadyNs = timing?.transcriptReadyNs ?? DispatchTime.now().uptimeNanoseconds
         let prompt = "The other person on the call just said: \"\(trimmed)\"\n\nGive me a clear, simple reply I can say back."
         let resume = ResumeStore.shared
-        let systemPrompt = buildSystemPrompt(meetingContext: meetingModeCapture.getContextForPrompt(),
-                                             languageMode: meetingLanguageMode,
-                                             resumeContext: resume.promptResumeContext,
-                                             roleNotes: resume.promptRoleNotes,
-                                             conversationHistory: history)
+        let meetingContext = meetingModeCapture.getContextForPrompt()
+        let languageMode = meetingLanguageMode
 
         let task = Task { @MainActor in
             defer {
@@ -875,6 +1002,13 @@ struct BarView: View {
                 streamTasks[id] = nil
             }
             do {
+                let projectContext = await ProjectManager.shared.context(for: trimmed, provider: provider)
+                let systemPrompt = buildSystemPrompt(meetingContext: meetingContext,
+                                                     languageMode: languageMode,
+                                                     resumeContext: resume.promptResumeContext,
+                                                     roleNotes: resume.promptRoleNotes,
+                                                     projectContext: projectContext,
+                                                     conversationHistory: history)
                 let service = AIServiceFactory.make(for: provider)
                 let stream = try await service.send(prompt: prompt, systemPrompt: systemPrompt)
                 var loggedFirstToken = false
@@ -1001,12 +1135,12 @@ struct EscapeKeyHandler: NSViewRepresentable {
                           window.isVisible,
                           window.isKeyWindow,
                           event.window === window else {
-                        // Suggestion hotkeys (⌥Space / ⌥R / ⌥F) normally also
-                        // insert their Option characters into the focused text
-                        // field. Consume the app-local copy; the Carbon hotkey
-                        // still delivers the suggestion.
+                        // Editable hotkeys (⌥Space / ⌥R / ⌥F / ⌥⇧S) normally
+                        // also insert their Option characters into the focused
+                        // text field. Consume the app-local copy; the Carbon
+                        // hotkey still delivers the action.
                         if !HotkeyManager.shared.suggestionHotkeysAreSuspended,
-                           HotkeyStore.shared.isSuggestionHotkey(event) {
+                           HotkeyStore.shared.isEditableHotkey(event) {
                             return nil
                         }
                         return event
