@@ -45,10 +45,23 @@ enum MeetingLanguageMode: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Language code for the alternative Whisper engines (Groq
+    /// whisper-large-v3 and WhisperKit large-v3-turbo). Measured with
+    /// large-v3-turbo: forcing "en" garbles Hinglish, while "hi" transcribes
+    /// English questions perfectly and Hinglish/Hindi correctly, keeping tech
+    /// terms in English. Hindi words come back in Devanagari.
+    var alternativeWhisperLanguageCode: String {
+        switch self {
+        case .english: return "en"
+        case .hinglish, .hindi: return "hi"
+        }
+    }
+
     /// Initial prompt that biases Whisper toward technical vocabulary and, for
-    /// Hinglish/Hindi, Roman (Latin) script instead of Devanagari.
+    /// Hinglish/Hindi, Roman (Latin) script instead of Devanagari. The terms
+    /// come from the shared SpeechVocabulary.
     var whisperInitialPrompt: String {
-        let terms = "API, JSON, GitHub, Swift, Python, TypeScript, React, Docker, AWS, LLM, RAG, embedding, token, SRAM, LangChain, LangGraph, Kubernetes, PostgreSQL, gRPC."
+        let terms = SpeechVocabulary.offlinePromptTerms.joined(separator: ", ") + "."
         switch self {
         case .english:
             return "Technical terms: \(terms)"
@@ -72,6 +85,18 @@ enum MeetingLanguageMode: String, CaseIterable, Identifiable {
         self == .hinglish || self == .hindi
     }
 
+    /// Hinglish transcripts are shown in Roman script, so any Devanagari the
+    /// engine writes is converted (HinglishTransliterator). Hindi keeps it.
+    var romanizesTranscript: Bool {
+        self == .hinglish
+    }
+
+    /// The meeting transcript text as it should be shown and sent to the AI.
+    func displayTranscript(_ text: String) -> String {
+        guard romanizesTranscript, HinglishTransliterator.containsDevanagari(text) else { return text }
+        return HinglishTransliterator.romanize(text)
+    }
+
     /// Extra system-prompt instruction for Hindi-family replies. English
     /// replies stay in English; Hindi/Hinglish replies are natural Hinglish in
     /// Roman (Latin) script rather than Devanagari.
@@ -80,7 +105,8 @@ enum MeetingLanguageMode: String, CaseIterable, Identifiable {
         return """
         Language: Reply in natural Hinglish when the user or meeting is speaking Hindi or Hinglish. \
         Write Hindi words in Roman (Latin) script and English words in Latin script, mixed the way people actually speak. \
-        Keep names, numbers, dates, and code identifiers exact. Do not use Devanagari unless quoting it.
+        Keep names, numbers, dates, and code identifiers exact. Do not use Devanagari unless quoting it. \
+        The question may arrive in Devanagari; still write the reply in Roman letters.
         """
     }
 }

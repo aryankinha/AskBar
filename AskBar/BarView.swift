@@ -54,6 +54,10 @@ struct BarView: View {
     @State private var activeStreamIDs: Set<UUID> = []
     @State private var isSolvingScreen: Bool = false
     private var isLoading: Bool { !activeStreamIDs.isEmpty }
+    // Merging of mid-question pauses (see handleIncomingUtterance).
+    @State private var lastSpeakerMessageID: UUID?
+    @State private var lastSpeakerAt: Date = .distantPast
+    @State private var lastAutoReplyID: UUID?
 
     // MARK: Speech (mic) and meeting (call audio)
     @StateObject private var speechManager = SpeechManager.shared
@@ -77,8 +81,17 @@ struct BarView: View {
     // MARK: Layout
     private let collapsedHeight: CGFloat = 60
 
+    /// Minimised: the conversation is kept but the panel shrinks to the bar.
+    @State private var isMinimized: Bool = false
+    /// A new answer arrived while minimised (shows a dot on the restore pill).
+    @State private var hasUnseenAnswer: Bool = false
+
     private var isExpanded: Bool {
-        isLoading || !messages.isEmpty
+        (isLoading || !messages.isEmpty) && !isMinimized
+    }
+
+    private var isAnyAnswerStreaming: Bool {
+        isLoading || isSolvingScreen
     }
 
     var body: some View {
@@ -97,6 +110,12 @@ struct BarView: View {
         .overlay(barBorderOverlay)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isExpanded)
         .onChange(of: isExpanded) { _, exp in onExpansionChange(exp) }
+        .onChange(of: messages.last?.text) { _, _ in
+            if isMinimized, let last = messages.last,
+               last.role == .assistant || last.role == .autoSuggestion {
+                hasUnseenAnswer = true
+            }
+        }
         .onChange(of: meetingModeCapture.isCapturing) { _, capturing in
             if !capturing {
                 lastAutoTriggerTranscript = ""
@@ -174,7 +193,8 @@ struct BarView: View {
     // MARK: - Composer
 
     private var composer: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
+            dragHandle
             providerPill
             meetingPill
 
@@ -184,11 +204,67 @@ struct BarView: View {
                 .focused($composerFocused)
                 .onSubmit { sendUserPrompt() }
 
+            if isMinimized && !messages.isEmpty {
+                restoreButton
+            }
             solveScreenButton
             primaryAction
         }
-        .padding(.horizontal, 14)
+        .padding(.leading, 10)
+        .padding(.trailing, 14)
         .frame(height: collapsedHeight)
+    }
+
+    private var dragHandle: some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.tertiary)
+            .frame(width: 14, height: 28)
+            .contentShape(Rectangle())
+            .overlay(WindowDragArea())
+            .help("Drag to reposition AskBar")
+            .accessibilityLabel("Drag to reposition AskBar")
+    }
+
+    // MARK: Minimise / restore
+
+    /// Shown while minimised: a spinner while an answer is being written, a
+    /// dot when a new one arrived; click to expand the conversation again.
+    private var restoreButton: some View {
+        Button {
+            restoreConversation()
+        } label: {
+            HStack(spacing: 5) {
+                if isAnyAnswerStreaming {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                Text("Answer")
+                    .font(.system(size: 11, weight: .medium))
+                if hasUnseenAnswer && !isAnyAnswerStreaming {
+                    Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                }
+            }
+            .foregroundStyle(Color.primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color.accentColor.opacity(hasUnseenAnswer ? 0.25 : 0.12)))
+        }
+        .buttonStyle(.plain)
+        .help("Show the answer")
+        .accessibilityLabel(hasUnseenAnswer ? "Show the new answer" : "Show the answer")
+    }
+
+    private func minimizeConversation() {
+        isMinimized = true
+        hasUnseenAnswer = false
+    }
+
+    private func restoreConversation() {
+        isMinimized = false
+        hasUnseenAnswer = false
     }
 
     private var composerPlaceholder: String {
@@ -625,6 +701,17 @@ struct BarView: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Button {
+                minimizeConversation()
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+            }
+            .buttonStyle(.plain)
+            .help("Minimise — keep the answer, shrink to the bar")
+            .accessibilityLabel("Minimise conversation")
+            Button {
                 copyThread()
             } label: {
                 Image(systemName: "doc.on.doc")
@@ -749,6 +836,7 @@ struct BarView: View {
             suppressNextAutoSend = true
             speechManager.stopRecording()
         }
+        restoreConversation()
         inputText = ""
         speechManager.baseText = ""
         composerFocused = true
@@ -765,6 +853,7 @@ struct BarView: View {
             return
         }
         guard !isLoading else { return }
+        restoreConversation()
         let latestUtterance = messages.last(where: { $0.role == .speaker })?.text ?? ""
         let context = meetingModeCapture.getContextForPrompt()
         let history = ConversationMemory.format(messages)
@@ -884,6 +973,7 @@ struct BarView: View {
     private func solveScreenQuestion() {
         guard !isSolvingScreen else { return }
         isSolvingScreen = true
+        restoreConversation()
 
         messages.append(ConversationMessage(role: .user,
                                             text: "Solve the question on my screen",
@@ -903,6 +993,8 @@ struct BarView: View {
         let attachImage = provider.selectedModelSupportsImages
         let resume = ResumeStore.shared
         let requestStartNs = DispatchTime.now().uptimeNanoseconds
+        // Handshake with the AI host while the screen is captured and OCR'd.
+        AIServiceFactory.prewarmConnection(for: provider)
 
         let task = Task { @MainActor in
             defer {
@@ -928,9 +1020,9 @@ struct BarView: View {
                                                                roleNotes: resume.promptRoleNotes,
                                                                projectContext: projectContext)
                 let service = AIServiceFactory.make(for: provider)
-                let stream = try await service.send(prompt: prompt,
-                                                    systemPrompt: systemPrompt,
-                                                    imageJPEG: attachImage ? capture.jpeg : nil)
+                let stream = try await service.solveScreen(prompt: prompt,
+                                                           systemPrompt: systemPrompt,
+                                                           imageJPEG: attachImage ? capture.jpeg : nil)
                 var loggedFirstToken = false
                 for try await chunk in stream {
                     if Task.isCancelled { break }
@@ -967,13 +1059,40 @@ struct BarView: View {
         let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        // Always append a speaker bubble so the user sees what was heard.
-        let history = ConversationMemory.format(messages)
-        messages.append(ConversationMessage(role: .speaker,
-                                            text: trimmed,
-                                            isStreaming: false,
-                                            isError: false,
-                                            timestamp: Date()))
+        // A fragment that continues the previous question (the speaker only
+        // paused) is merged into its bubble; the answer to the partial
+        // question is dropped and the whole question is answered.
+        let now = Date()
+        let question: String
+        let history: String
+        if let speakerIdx = UtteranceContinuation.mergeTarget(in: messages,
+                                                              lastSpeakerID: lastSpeakerMessageID,
+                                                              lastSpeakerAt: lastSpeakerAt,
+                                                              lastAutoReplyID: lastAutoReplyID,
+                                                              now: now) {
+            if let replyID = lastAutoReplyID {
+                streamTasks[replyID]?.cancel()
+                streamTasks[replyID] = nil
+                activeStreamIDs.remove(replyID)
+                messages.removeAll { $0.id == replyID }
+            }
+            history = ConversationMemory.format(Array(messages[..<speakerIdx]))
+            messages[speakerIdx].text += " " + trimmed
+            question = messages[speakerIdx].text
+        } else {
+            // Always append a speaker bubble so the user sees what was heard.
+            history = ConversationMemory.format(messages)
+            let speakerMsg = ConversationMessage(role: .speaker,
+                                                 text: trimmed,
+                                                 isStreaming: false,
+                                                 isError: false,
+                                                 timestamp: now)
+            messages.append(speakerMsg)
+            lastSpeakerMessageID = speakerMsg.id
+            question = trimmed
+        }
+        lastSpeakerAt = now
+        lastAutoReplyID = nil
 
         // Only auto-respond when the toggle is on, and serialize replies so a
         // fast speaker cannot pile up overlapping API requests.
@@ -986,12 +1105,13 @@ struct BarView: View {
                                         timestamp: Date())
         messages.append(aiMsg)
         let id = aiMsg.id
+        lastAutoReplyID = id
         activeStreamIDs.insert(id)
         let provider = selectedProvider
         let model = provider.selectedModel
         let timing = meetingModeCapture.lastUtteranceTiming
         let transcriptReadyNs = timing?.transcriptReadyNs ?? DispatchTime.now().uptimeNanoseconds
-        let prompt = "The other person on the call just said: \"\(trimmed)\"\n\nGive me a clear, simple reply I can say back."
+        let prompt = "The other person on the call just said: \"\(question)\"\n\nGive me a clear, simple reply I can say back."
         let resume = ResumeStore.shared
         let meetingContext = meetingModeCapture.getContextForPrompt()
         let languageMode = meetingLanguageMode
@@ -1002,7 +1122,7 @@ struct BarView: View {
                 streamTasks[id] = nil
             }
             do {
-                let projectContext = await ProjectManager.shared.context(for: trimmed, provider: provider)
+                let projectContext = await ProjectManager.shared.context(for: question, provider: provider)
                 let systemPrompt = buildSystemPrompt(meetingContext: meetingContext,
                                                      languageMode: languageMode,
                                                      resumeContext: resume.promptResumeContext,
@@ -1048,7 +1168,11 @@ struct BarView: View {
         activeStreamIDs.removeAll()
         lastAutoTriggerAt = nil
         lastAutoTriggerTranscript = ""
+        lastSpeakerMessageID = nil
+        lastAutoReplyID = nil
         messages.removeAll()
+        isMinimized = false
+        hasUnseenAnswer = false
     }
 
     private func copyThread() {
